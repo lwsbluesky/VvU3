@@ -8,7 +8,7 @@ from feature_fixture_server import png
 ROOT=Path(__file__).resolve().parents[1]
 OUT=Path(os.environ.get('VVU3_QA_OUT',ROOT/'reports/regression-20261230/evidence'))
 OUT.mkdir(parents=True,exist_ok=True)
-RELEASE=ROOT/'dist/VvU3-V2.0.0-Portable' if os.environ.get('VVU3_QA_PUBLISHED')=='1' else ROOT/'target/release'
+RELEASE=ROOT/'dist/VvU3-V2.0.1-Portable' if os.environ.get('VVU3_QA_PUBLISHED')=='1' else ROOT/'target/release'
 LIBRARIES=RELEASE if (RELEASE/'portable.flag').is_file() else ROOT/'runtime'
 FIX=ROOT/'reports/fixtures'
 EXE=RELEASE/'vvu3.exe'
@@ -305,10 +305,19 @@ def regression():
                     wait(lambda:js("!$('settings-save').disabled && document.body.dataset.theme")==theme)
                     assert settings()['theme']==theme and not js("$('settings-dialog').open")
                 js('openSettings()')
-                js("$('setting-subtitle_size').value=32;$('setting-subtitle_order').value='translation_only';$('setting-subtitle_align').value='right';updateSubtitlePreview()")
-                assert js("$('preview-original').hidden && $('preview-translation').parentElement.style.fontSize==='32px' && $('preview-translation').parentElement.style.textAlign==='right'")
+                js("$('setting-subtitle_size').value=32;$('setting-subtitle_height').value=20;$('setting-subtitle_position').value='bottom';$('setting-subtitle_order').value='translation_only';$('setting-subtitle_align').value='right';updateSubtitlePreview()")
+                # The preview is a miniature of the player's 720-unit canvas.
+                # Verify actual rendered scale and alignment rather than a CSS literal.
+                assert js("""(()=>{
+                    const text=$('preview-translation'), style=getComputedStyle(text);
+                    const canvas=text.closest('.subtitle-preview').getBoundingClientRect();
+                    const region=text.parentElement.getBoundingClientRect();
+                    return $('preview-original').hidden && text.offsetHeight>0 && style.textAlign==='right'
+                        && Math.abs(parseFloat(style.fontSize)*720/canvas.height-32)<.1
+                        && Math.abs(region.right-canvas.right)<1 && Math.abs((region.top+region.bottom)/2-(canvas.bottom-canvas.height*.2))<1;
+                })()""")
                 js("closeDialog('settings-dialog')")
-            case('界面与窗口','外观保存与字幕预览','依次保存浅色、深色、玻璃；预览 32 号右对齐仅译文','三种主题均生效；预览字号、对齐和可见性一致',themes)
+            case('界面与窗口','外观保存与字幕预览','依次保存浅色、深色、玻璃；预览 32 号右对齐仅译文，中心距底部 20%','三种主题均生效；预览字号、对齐和可见性一致',themes)
             def validation():
                 for key,value in [('epg_timezone_minutes',850),('subtitle_size',90),('asr_mode','xx'),('offline_model','unknown'),('ai_endpoint','http://example.invalid/')]:
                     try:save(**{key:value})

@@ -3,6 +3,8 @@ mod features;
 #[allow(dead_code)] // The smoke example only exercises synchronous playback.
 #[path = "../src/player.rs"]
 mod player;
+#[path = "../src/subtitle_layout.rs"]
+mod subtitle_layout;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -72,24 +74,73 @@ fn run() -> Result<serde_json::Value, String> {
     if first.is_none() {
         return Err("decoded media time did not advance".into());
     }
-    player.styled_subtitle(
-        "Hello, VVU3!",
-        "你好，VVU3！",
-        &features::Settings {
-            subtitle_size: 32,
-            subtitle_margin: 30,
-            subtitle_align: "center".into(),
-            subtitle_position: "bottom".into(),
-            subtitle_original_color: "#ffffff".into(),
-            subtitle_color: "#74e4cf".into(),
-            subtitle_order: "below".into(),
-        },
-    )?;
+    if std::env::var_os("VVU3_QA_SUBTITLE_FRAMES").is_some() {
+        for (name, pos, align, height, width, long) in [
+            ("bottom", "bottom", "center", 40, 60, false),
+            ("right", "top", "right", 40, 30, true),
+            ("left", "center", "left", 20, 35, true),
+            ("center", "center", "center", 10, 50, false),
+        ] {
+            player.styled_subtitle(
+                if long {
+                    "This is a longer subtitle for verifying real rendering in the player."
+                } else {
+                    "Hello, VVU3!"
+                },
+                if long {
+                    "这是一段比较长的字幕，用来测试自动换行和区域边界。"
+                } else {
+                    "你好，VVU3！"
+                },
+                &features::Settings {
+                    subtitle_size: 32,
+                    subtitle_margin: 30,
+                    subtitle_height: height,
+                    subtitle_width: width,
+                    subtitle_align: align.into(),
+                    subtitle_position: pos.into(),
+                    subtitle_original_color: "#ffffff".into(),
+                    subtitle_color: "#74e4cf".into(),
+                    subtitle_order: "below".into(),
+                },
+            )?;
+            for _ in 0..15 {
+                let mut message = unsafe { std::mem::zeroed() };
+                unsafe {
+                    while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            player.command(&["screenshot-to-file", &format!("{name}.png"), "window"])?;
+        }
+        player.clear_subtitle();
+        std::thread::sleep(Duration::from_millis(250));
+        player.command(&["screenshot-to-file", "cleared.png", "window"])?;
+    } else {
+        player.styled_subtitle(
+            "Hello, VVU3!",
+            "你好，VVU3！",
+            &features::Settings {
+                subtitle_size: 32,
+                subtitle_margin: 30,
+                subtitle_height: 10,
+                subtitle_width: 60,
+                subtitle_align: "center".into(),
+                subtitle_position: "bottom".into(),
+                subtitle_original_color: "#ffffff".into(),
+                subtitle_color: "#74e4cf".into(),
+                subtitle_order: "below".into(),
+            },
+        )?;
+    }
     player.set_property("vid", "no")?;
     player.set_property("vid", "auto")?;
     if let Some(path) = excerpt {
         player.audio_excerpt(status.position - 6.0, status.position, &PathBuf::from(path))?;
-        player.subtitle("Synthetic speech subtitle test")?;
+        player.clear_subtitle();
         if std::fs::metadata(path)
             .map_err(|_| "excerpt not written")?
             .len()

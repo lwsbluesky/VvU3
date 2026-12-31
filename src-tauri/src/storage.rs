@@ -16,7 +16,7 @@ pub fn data_dir() -> Result<PathBuf, String> {
     Ok(path)
 }
 #[cfg(windows)]
-fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+pub(super) fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::Cryptography::{
@@ -65,7 +65,7 @@ fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 #[cfg(not(windows))]
-fn protect(_bytes: &[u8], _encrypt: bool) -> Result<Vec<u8>, String> {
+pub(super) fn protect(_bytes: &[u8], _encrypt: bool) -> Result<Vec<u8>, String> {
     Err("此存储适配器当前仅支持 Windows".into())
 }
 // Decode straight into the final type. Building a serde_json::Value tree first

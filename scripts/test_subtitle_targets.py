@@ -1,0 +1,115 @@
+"""Language routing and percentage layout in the real, isolated Windows app."""
+import json
+import subprocess
+import time
+from regression_desktop import Fixture, app, invoke, portable, station, wait
+
+
+class Service(Fixture):
+    def do_GET(self):
+        if self.path in self.server.media:
+            return self.reply(self.server.media[self.path], 'video/x-matroska')
+        super().do_GET()
+
+    def do_POST(self):
+        data = self.rfile.read(int(self.headers['Content-Length']))
+        self.server.calls.append(self.path)
+        if self.path == '/asr':
+            assert b'RIFF' in data
+            result = {'text': 'Bonjour tout le monde', 'language': 'fr'}
+        else:
+            assert self.path == '/translate' and b'RIFF' not in data
+            messages = json.loads(data)['messages']
+            self.server.prompts.append(messages[0]['content'])
+            result = {'choices': [{'message': {'content': 'Hello everyone'}}]}
+        self.reply(json.dumps(result).encode(), 'application/json')
+
+
+def run():
+    with portable() as folder, station(folder, speech=True) as server:
+        server.RequestHandlerClass = Service
+        server.media, server.prompts = {}, []
+        (folder/'intro.srt').write_text('1\n00:00:00,100 --> 00:00:17,500\nBonjour tout le monde\n', encoding='utf8')
+        for name, language in [('foreign', 'fra'), ('same', 'eng')]:
+            file = name+'.mkv'
+            subprocess.run(['ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i',
+                            'color=size=320x180:rate=15:duration=19', '-f', 'lavfi', '-i',
+                            'anullsrc=r=16000:cl=mono', '-i', 'intro.srt', '-t', '19',
+                            '-map', '0:v', '-map', '1:a', '-map', '2:s', '-metadata:s:a:0',
+                            'language='+language, '-c:v', 'libx264', '-c:a', 'aac', '-c:s', 'srt', file],
+                           cwd=folder, check=True, timeout=20)
+            server.media['/'+file]=(folder/file).read_bytes()
+        server.playlist = '#EXTM3U\n'+''.join(
+            f'#EXTINF:-1,{name}\n{server.base}/{file}\n' for name,file in [
+                ('CCTV-1 综合','live.m3u8'),('BBC News','foreign.mkv'),('法语频道','same.mkv'),
+                ('Test','unlabelled.m3u8'),('CNN','news.m3u8')])
+        with app(folder) as page:
+            js = page.evaluate
+            def cmd(name, **kw): return invoke(page, name, **kw)
+            def view(): return cmd('caption_status')
+            def save(**kw): cmd('save_settings', settings={**cmd('get_settings'), **kw})
+            def play(name):
+                js('name=>play(channels.find(c=>c.name===name))', name)
+                wait(lambda: js("lastStatus?.session.generation===session.generation && lastStatus.playback.phase==='playing' && !captionStarting") and view()['enabled'], 15)
+            wait(lambda:js("!document.body.classList.contains('booting')"))
+            cmd('save_source',profile=dict(kind='url',name='QA',url=server.base+'/list.m3u',subtitles=True))
+            js('Promise.all([loadCatalog(),loadSources()])')
+            js('openSettings()')
+            assert js("$('setting-target_language').value==='auto' && $('setting-skip_target_language').disabled")
+            js('''base=>{
+                const input=(key,value)=>{const el=$('setting-'+key);el.value=value;el.dispatchEvent(new Event('input'));el.dispatchEvent(new Event('change'));};
+                input('target_language','zh');$('setting-skip_target_language').click();
+                input('subtitle_height',40);input('subtitle_width',60);
+                input('ai_endpoint',base+'/translate');input('ai_model','fixture');
+            }''',server.base)
+            dims=js('''(()=>{const r=$('preview-region'),p=r.parentElement.getBoundingClientRect(),b=r.getBoundingClientRect();return [b.width/p.width,(b.top+b.height/2-p.top)/p.height,(b.left-p.left)/p.width]})()''')
+            assert all(abs(a-b)<.002 for a,b in zip(dims,[.6,.6,.2])),dims
+            js("$('settings-save').click()")
+            wait(lambda:js("!$('settings-dialog').open"))
+            settings=cmd('get_settings')
+            assert settings['target_language']=='zh' and settings['skip_target_language']
+            assert settings['subtitle_width']==60 and settings['subtitle_height']==40
+            for bad in [dict(subtitle_width=0),dict(subtitle_height=101),dict(target_language='unlisted')]:
+                try: save(**bad)
+                except ValueError: pass
+                else: raise AssertionError('accepted out-of-range caption settings')
+            print('PASS target switch, 40% from bottom, 60% width preview, save, range validation', flush=True)
+            # No speech model exists in this installation. A matched station must
+            # not try to acquire it, capture audio, or open the setup dialog.
+            play('CCTV-1 综合')
+            assert view()['source']=='skipped' and '频道名称' in view()['status']
+            assert not (folder/'data/caption-cache').exists()
+            assert not server.prompts and not js("$('settings-dialog').open")
+            save(target_language='en')
+            play('法语频道')
+            wait(lambda:view()['original']=='Bonjour tout le monde')
+            time.sleep(.6)
+            assert view()['source']=='native' and not view()['translation'] and not server.prompts
+            play('BBC News')
+            wait(lambda:view()['translation']=='Hello everyone')
+            assert len(server.prompts)==1 and 'into English only' in server.prompts[0]
+            print('PASS no model or capture for same-language station; track overrides name; native text preserved; fixed target used', flush=True)
+            save(asr_mode='online', asr_endpoint=server.base+'/asr', asr_model='fixture')
+            play('CNN')
+            assert view()['source']=='skipped'
+            time.sleep(4.6)
+            assert '/asr' not in server.calls
+            play('Test')
+            wait(lambda:view()['translation']=='Hello everyone',14)
+            assert '/asr' in server.calls
+            save(target_language='fr')
+            wait(lambda:view()['source']=='skipped',14)
+            count=len(server.calls); time.sleep(4.6)
+            assert count==len(server.calls) and not view()['translation']
+            save(skip_target_language=False,target_language='en')
+            wait(lambda:view()['translation']=='Hello everyone',14)
+            print('PASS online skip, other station resumes, detected target stops further requests, setting change resumes',flush=True)
+            js("action('stop')")
+        with app(folder) as page:
+            saved=invoke(page,'get_settings')
+            assert saved['subtitle_height']==40 and saved['subtitle_width']==60 and saved['target_language']=='en'
+            print('PASS choices restored on restart',flush=True)
+
+
+if __name__ == '__main__':
+    run()

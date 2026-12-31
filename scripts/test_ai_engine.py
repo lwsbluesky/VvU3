@@ -37,6 +37,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         reply='测试译文'
         if self.path=='/en' and 'into English only' in request['messages'][0]['content']:
             reply='Good morning!'
+        if self.path=='/fragment': reply='That.'
         if self.path=='/echo': reply=request['messages'][-1]['content']
         body = json.dumps({'choices': [{'message': {'content': reply}, 'finish_reason':'length' if self.path=='/truncated' else 'stop'}]}).encode()
         self.send_response(200)
@@ -58,9 +59,9 @@ class WorkerTests(unittest.TestCase):
         cls.server.server_close()
         cls.thread.join()
 
-    def send(self, operation='health', text='', path='/v1/chat/completions', audio_path=None, deepseek=False):
+    def send(self, operation='health', text='', path='/v1/chat/completions', audio_path=None, deepseek=False, target="auto"):
         env = {k: v for k, v in os.environ.items() if not k.startswith('VVU3_')}
-        env.update(VVU3_AI_ENDPOINT=f'http://127.0.0.1:{self.server.server_port}{path}',
+        env.update(VVU3_SUBTITLE_TARGET=target, VVU3_AI_ENDPOINT=f'http://127.0.0.1:{self.server.server_port}{path}',
                    VVU3_AI_MODEL='test-fixture', VVU3_AI_KEY='synthetic-test-key')
         env.update(VVU3_ASR_ENDPOINT=f'http://127.0.0.1:{self.server.server_port}/v1/audio/transcriptions',
                    VVU3_ASR_MODEL='whisper-fixture', VVU3_ASR_KEY='synthetic-asr-key')
@@ -77,6 +78,11 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(response['session'], job['session'])
         self.assertEqual(result.stderr, '')
         return response
+
+    def test_live_fragment_is_not_a_translation(self):
+        self.assertFalse(self.send('translate_live', '天气晴朗', path='/fragment')['ok'])
+        self.assertTrue(self.send('translate_live', '那个', path='/fragment')['ok'])
+        self.assertTrue(self.send('translate', '那个', path='/fragment')['ok'])
 
     def test_health(self):
         self.assertTrue(self.send()['ok'])
@@ -96,6 +102,13 @@ class WorkerTests(unittest.TestCase):
             result=self.send('translate',source,path=path)
             self.assertFalse(result['ok']);self.assertEqual(result['text'],'')
             self.assertIn('语言',result['error'])
+
+    def test_fixed_target_uses_same_language_for_prompt_and_check_but_not_manual_requests(self):
+        live=self.send('translate_live','Bonjour !',path='/en',target='en')
+        self.assertEqual(live['text'],'Good morning!')
+        self.assertIn('into English only',self.server.received[-1]['messages'][0]['content'])
+        self.assertFalse(self.send('translate_live','Bonjour !',target='en')['ok'])
+        self.assertEqual(self.send('translate','Bonjour !',target='en')['text'],'测试译文')
 
     def test_live_context_is_limited_to_the_last_adjacent_same_direction_cue(self):
         env={k:v for k,v in os.environ.items() if not k.startswith('VVU3_')}

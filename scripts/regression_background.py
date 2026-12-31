@@ -21,7 +21,7 @@ CASES = ['test_ai_engine', 'test_offline_engine', 'test_release_retention',
          'test_mouse_playback', 'test_switch_audio', 'test_playback_controls',
          'test_floating_window', 'test_programme_controls', 'test_subtitle_setup',
          'test_caption_pipeline', 'test_native_switch', 'test_bilingual_live',
-         'test_neighbors']
+         'test_live_controls', 'test_logo_archive', 'test_subtitle_targets']
 
 
 def launch():
@@ -56,7 +56,7 @@ def run(args):
         return 2
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    runtime = ROOT / ('dist/VvU3-V2.0.0-Portable' if args.published else 'target/release')
+    runtime = ROOT / ('dist/VvU3-V2.0.1-Portable' if args.published else 'target/release')
     params = {'test_ai_engine': [runtime/'vvu3-ai-engine.exe'],
               'test_offline_engine': [runtime]}
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith(('VVU3_', 'WEBVIEW2_'))}
@@ -78,7 +78,7 @@ if __name__ == '__main__':
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--published', action='store_true')
     parser.add_argument('--desktop', help=argparse.SUPPRESS)
-    parser.add_argument('--cases', nargs='+', choices=CASES + ['benchmark_neighbor_switch'])
+    parser.add_argument('--cases', nargs='+', choices=CASES + ['test_subtitle_frames', 'benchmark_resources', 'benchmark_captions'])
     args = parser.parse_args()
     if args.desktop:
         sys.exit(run(args))

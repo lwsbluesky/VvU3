@@ -25,7 +25,6 @@ pub struct Profile {
     pub update_on_open: bool,
     pub logos: bool,
     pub subtitles: bool,
-    pub neighbor_mode: crate::neighbors::Mode,
     pub epg_shift: i32,
     pub replay_shift: i32,
     pub catchup: String,
@@ -72,7 +71,6 @@ impl Profile {
             update_on_open: self.update_on_open,
             logos: self.logos,
             subtitles: self.subtitles,
-            neighbor_mode: self.neighbor_mode,
             epg_shift: self.epg_shift,
             replay_shift: self.replay_shift,
             catchup: self.catchup.clone(),
@@ -132,19 +130,26 @@ mod tests {
         assert_eq!(p.auto_guide("global"), Some("profile"));
     }
     #[test]
+    fn old_prefetch_preferences_are_ignored_on_upgrade() {
+        let old = serde_json::json!({"name":"fixture", "neighbor_mode":"both"});
+        let profile: Profile = serde_json::from_value(old).unwrap();
+        assert_eq!(profile.name, "fixture");
+        assert!(serde_json::to_value(profile)
+            .unwrap()
+            .get("neighbor_mode")
+            .is_none());
+    }
+    #[test]
     fn editor_excludes_cache_and_only_metadata_can_reuse_playback() {
         let p = Profile {
             kind: "url".into(),
             text: "cached".into(),
-            neighbor_mode: crate::neighbors::Mode::Both,
             password: "fixture".into(),
             deleted: vec!["removed".into()],
             ..Default::default()
         };
         let mut edit = p.editable();
         assert!(edit.text.is_empty() && edit.password.is_empty() && edit.deleted.is_empty());
-        assert_eq!(edit.neighbor_mode, crate::neighbors::Mode::Both);
-        edit.neighbor_mode = crate::neighbors::Mode::Off;
         edit.name = "renamed".into();
         edit.update_hours = 6;
         edit.password = p.password.clone();
@@ -889,10 +894,10 @@ pub fn redirected_hls(route: &Route) -> Option<RedirectedHls> {
     }
     let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
     crate::player::media_proxy(url.as_str(), &matcher)?;
-    // This optimization is optional: preserve libmpv's normal route on any error.
+    // One short budget for the entire optional redirect hint, not the media open.
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_millis(650))
         .redirect(reqwest::redirect::Policy::limited(3))
         .user_agent(PLAYLIST_USER_AGENT)
         .build()
@@ -1189,8 +1194,7 @@ fn store_profile(state: &Shared, mut profile: Profile, refresh: bool) -> Result<
             let count = old.channels.len();
             let changed = old.name != profile.name
                 || old.update_hours != profile.update_hours
-                || old.update_on_open != profile.update_on_open
-                || old.neighbor_mode != profile.neighbor_mode;
+                || old.update_on_open != profile.update_on_open;
             if !changed {
                 return if selected {
                     Ok(count)
@@ -1198,16 +1202,10 @@ fn store_profile(state: &Shared, mut profile: Profile, refresh: bool) -> Result<
                     select_cached(state, &mut lib, &profile.id)
                 };
             }
-            let previous = (
-                old.name.clone(),
-                old.update_hours,
-                old.update_on_open,
-                old.neighbor_mode,
-            );
+            let previous = (old.name.clone(), old.update_hours, old.update_on_open);
             old.name = profile.name;
             old.update_hours = profile.update_hours;
             old.update_on_open = profile.update_on_open;
-            old.neighbor_mode = profile.neighbor_mode;
             let saved = if selected {
                 storage::save_value(&state.features.dir, "sources.json", &*lib).map(|_| count)
             } else {
@@ -1216,21 +1214,8 @@ fn store_profile(state: &Shared, mut profile: Profile, refresh: bool) -> Result<
             };
             if saved.is_err() {
                 if let Some(old) = lib.profiles.iter_mut().find(|p| p.id == profile.id) {
-                    (
-                        old.name,
-                        old.update_hours,
-                        old.update_on_open,
-                        old.neighbor_mode,
-                    ) = previous;
+                    (old.name, old.update_hours, old.update_on_open) = previous;
                 }
-            } else if selected && previous.3 != profile.neighbor_mode {
-                // Changing the connection budget must not re-download the playlist or retune.
-                state
-                    .model
-                    .lock()
-                    .map_err(|_| "频道不可用")?
-                    .neighbors
-                    .configure(profile.neighbor_mode);
             }
             return saved;
         }

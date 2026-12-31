@@ -36,6 +36,19 @@ with sync_playwright() as p:
  page.goto((root/'ui/index.html').as_uri())
  page.wait_for_function("mock.handoff && isLoading",timeout=3000)
  assert page.locator('.brand-animation').is_visible()
+ mascot=page.locator('.companion')
+ if not page.evaluate("matchMedia('(prefers-reduced-motion:reduce)').matches"):
+  # Sample two known frames of the active CSS animation. A busy background
+  # desktop can skip any particular wall-clock frame between browser calls.
+  assert mascot.evaluate("""e=>{
+    const intro=e.getAnimations().find(a=>a.animationName==='intro-arrive');
+    if(!intro || !['running','finished'].includes(intro.playState))return false;
+    const t=intro.currentTime;
+    const frame=ms=>{intro.currentTime=ms;return getComputedStyle(e).transform};
+    const first=frame(20),second=frame(250);
+    intro.currentTime=t;
+    return first!==second && first!=='none';
+  }""")
  assert not page.evaluate("performance.getEntriesByName('catalog-ready').length")
  # Even with the catalog request paused, the first menu click must work.
  page.locator('#diagnostics-open').click()
@@ -65,7 +78,8 @@ with sync_playwright() as p:
  page.wait_for_timeout(700)
  assert not page.locator('#primary-slot').evaluate("e=>e.classList.contains('waiting')")
  page.wait_for_timeout(450)
- assert page.locator('#primary-slot').evaluate("e=>e.classList.contains('waiting')")
+ assert not page.locator('#primary-slot').evaluate("e=>e.classList.contains('waiting')")
+ assert not page.locator('.brand-animation').is_visible()
  page.screenshot(path=str(out/'ui-restored-loading.png'))
  page.wait_for_timeout(3100)
  assert not page.locator('#primary-slot').evaluate("e=>e.classList.contains('waiting')")

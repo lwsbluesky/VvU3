@@ -46,7 +46,7 @@ function updateCaptions(data){
   const on=enabled||subtitleWanted;
   setText('captions-toggle',on?'关闭实时字幕':'开启实时字幕');
   $('captions-toggle').setAttribute('aria-pressed',String(on));
-  const source={native:'原生字幕',offline:'本机流式识别',online:'在线语音识别'}[v.source]||'';
+  const source={skipped:'同语种跳过',native:'原生字幕',offline:'本机流式识别',online:'在线语音识别'}[v.source]||'';
   setText('caption-source',source);$('caption-source').hidden=!enabled||!source;
   const summary=$('caption-summary');
   setText('caption-summary',captionFailure|| (v.translation_error?'翻译失败：'+v.translation_error:v.status==='实时字幕已更新'||v.status==='已显示原文，正在翻译…'?(v.translation||v.original||'等待语音…'):(v.status||'原生字幕优先 · 无字幕时识别语音')));

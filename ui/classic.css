@@ -235,3 +235,8 @@ body[data-theme=light] #guide-panel .reserve{color:#09695a;border-color:#09695a6
 .floating #view-favorite svg{width:18px;height:18px}
 .floating .view-audio{gap:1px}
 @media(max-width:380px){.floating #view-controls button{padding-inline:5px}.floating #view-drag{width:16px;padding-inline:2px}}
+
+/* Start motion on actual display, even if the SVG was already decoded. */
+.waiting .companion{height:calc(100% - 44px);animation:intro-arrive .48s ease-out both}
+@keyframes intro-arrive{from{opacity:.3;transform:translateY(16px) scale(.82)}70%{opacity:1;transform:translateY(-5px) scale(1.04)}to{opacity:1;transform:none}}
+@media(prefers-reduced-motion:reduce){.waiting .companion{animation:none}}

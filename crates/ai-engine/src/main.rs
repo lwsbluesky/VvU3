@@ -40,11 +40,16 @@ fn service_error(stage: &str, status: u16) -> String {
     format!("{stage}服务返回 HTTP {status}{reason}")
 }
 
-fn translation_body(url: &reqwest::Url, model: &str, text: &str) -> serde_json::Value {
+fn translation_body(
+    url: &reqwest::Url,
+    model: &str,
+    text: &str,
+    target: Target,
+) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": model,
         "messages": [
-            {"role":"system", "content":Target::for_text(text).prompt()},
+            {"role":"system", "content":target.prompt()},
             {"role":"user", "content":text}
         ]
     });
@@ -192,7 +197,7 @@ fn execute(job: &AiRequest, context: Option<&translation::Previous>) -> Result<S
                     &AiRequest {
                         id: job.id,
                         session: job.session,
-                        operation: "translate".into(),
+                        operation: "translate_live".into(),
                         text: original.clone(),
                         audio_path: None,
                     },
@@ -219,13 +224,18 @@ fn execute(job: &AiRequest, context: Option<&translation::Previous>) -> Result<S
             }
             let model = std::env::var("VVU3_AI_MODEL").map_err(|_| "尚未配置 VVU3_AI_MODEL")?;
             let key = std::env::var("VVU3_AI_KEY").unwrap_or_default();
-            let mut body = translation_body(&url, &model, &job.text);
+            let target = translation::target(job);
+            let mut body = translation_body(&url, &model, &job.text, target);
             if let Some(previous) = context {
                 previous.include(job, &mut body);
             }
             let mut response = client()?
                 .post(url)
-                .timeout(Duration::from_secs(15))
+                .timeout(if job.operation == "translate_live" {
+                    Duration::from_millis(4500)
+                } else {
+                    Duration::from_secs(15)
+                })
                 .bearer_auth(key)
                 .json(&body)
                 .send()
@@ -255,7 +265,17 @@ fn execute(job: &AiRequest, context: Option<&translation::Previous>) -> Result<S
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("AI 未返回译文")?;
-            Target::for_text(&job.text).check(&job.text, reply)
+            let checked = target.check(&job.text, reply)?;
+            if job.operation == "translate_live"
+                && vvu3_core::translation::isolated_that(&checked)
+                && !matches!(
+                    job.text.trim_matches(|c: char| !c.is_alphanumeric()),
+                    "那" | "那个" | "那個"
+                )
+            {
+                return Err("忽略孤立的翻译片段".into());
+            }
+            Ok(checked)
         }
         _ => Err("此操作尚未实现；不生成模拟识别结果".into()),
     }
@@ -343,23 +363,26 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::translation_body;
+    use super::{translation_body, Target};
 
     #[test]
     fn low_latency_option_is_limited_to_official_deepseek_models() {
         let official = reqwest::Url::parse("https://api.deepseek.com/chat/completions").unwrap();
         let other = reqwest::Url::parse("https://example.invalid/chat/completions").unwrap();
         assert_eq!(
-            translation_body(&official, "deepseek-flash", "Hi")["thinking"]["type"],
+            translation_body(&official, "deepseek-flash", "Hi", Target::Chinese)["thinking"]
+                ["type"],
             "disabled"
         );
-        let flash = translation_body(&official, "deepseek-flash", "Hi");
+        let flash = translation_body(&official, "deepseek-flash", "Hi", Target::Chinese);
         assert_eq!(flash["max_tokens"], 128);
         assert_eq!(flash["temperature"], 0.1);
-        assert!(translation_body(&other, "deepseek-flash", "Hi")
-            .get("thinking")
-            .is_none());
-        assert!(translation_body(&official, "custom", "Hi")
+        assert!(
+            translation_body(&other, "deepseek-flash", "Hi", Target::Chinese)
+                .get("thinking")
+                .is_none()
+        );
+        assert!(translation_body(&official, "custom", "Hi", Target::Chinese)
             .get("thinking")
             .is_none());
     }

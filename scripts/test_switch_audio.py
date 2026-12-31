@@ -1,5 +1,6 @@
 """Hold a synthetic Portal lookup open to observe the old decoder during a switch."""
 import json
+import select
 import time
 import threading
 from urllib.parse import parse_qs, urlsplit
@@ -8,6 +9,21 @@ from regression_desktop import Fixture, app, invoke, portable, station, wait
 class DelayedPortal(Fixture):
     def do_GET(self):
         url=urlsplit(self.path)
+        if url.path=='/slow.m3u8':
+            self.server.pending.set()
+            # No response headers yet. Confirm the previous HTTP connection
+            # actually goes away, independently of the UI and decoder phase.
+            until = time.monotonic() + 7
+            while time.monotonic() < until and not self.server.release.is_set():
+                if select.select([self.connection], [], [], .025)[0]:
+                    try:
+                        if self.connection.recv(1): continue
+                    except (ConnectionResetError, ConnectionAbortedError):
+                        pass
+                    self.server.disconnected_at = time.monotonic()
+                    self.server.disconnected.set()
+                    return
+            return self.reply(self.server.files['live.m3u8'], 'application/vnd.apple.mpegurl')
         if url.path!='/portal.php':return super().do_GET()
         params=parse_qs(url.query)
         action=params['action'][0]
@@ -65,5 +81,25 @@ def run():
         time.sleep(.7)
         assert cmd('status')['session']==session and js('current===channels[0].id&&!pendingTune')
         print('PASS failed switch stays stopped; late response cannot replace a newer tune')
+        playlist = f'#EXTM3U\n#EXTINF:-1,Slow\n{server.base}/slow.m3u8\n#EXTINF:-1,Fast\n{server.base}/fast.m3u8'
+        assert cmd('import_text', text=playlist) == 2
+        server.disconnected=threading.Event()
+        js('sourceAdded(2)')
+        server.pending.clear();server.release.clear()
+        try:
+            js('play(channels.find(c=>c.name==="Slow"))')
+            assert server.pending.wait(3), 'slow HLS was not opened'
+            start=time.monotonic()
+            js('play(channels.find(c=>c.name==="Fast"))')
+            wait(lambda:status()['phase']=='playing' and status()['width']==320, 3)
+            elapsed=time.monotonic()-start
+            assert elapsed < 2, elapsed
+            assert server.disconnected.wait(1), 'the old HLS request remained connected'
+            delay=server.disconnected_at-start
+            assert 0 <= delay < 1, delay
+            print('PASS stalled HLS socket disconnected in %.3fs'%delay)
+            print('PASS new HLS plays in %.3fs while old playlist request is stalled'%elapsed)
+        finally:
+            server.release.set()
 
 if __name__=='__main__':run()

@@ -25,6 +25,11 @@ const message = text => setText('message',text);
 const errorText = e => typeof e === 'string' ? e : (e?.message || '操作失败');
 async function call(command,args={}) { if(!invoke) throw new Error('请从 VvU3 桌面程序打开此界面'); return invoke(command,args); }
 async function attempt(fn) { try { return await fn(); } catch(e) { message(errorText(e)); return null; } }
+// Accepting a tune does not mean the reused native window has a new frame.
+function videoReady(){
+  return activePlayback&&!pendingTune&&lastStatus?.session?.generation===session.generation&&
+    lastStatus.playback?.phase==='playing'&&!lastStatus.playback.ended;
+}
 function refreshViewport() {
   if(!invoke) return;
   if(typeof layoutStudio==='function')layoutStudio();
@@ -74,7 +79,6 @@ function filterChannels(reset=true) {
   filtered=channels.filter(c=>(!starsOnly||c.favorite)&&(!group||c.group===group)&&c.name.toLocaleLowerCase().includes(q));
   $('channel-spacer').style.height=(filtered.length*rowHeight)+'px';$('library-empty').hidden=filtered.length>0;
   if(reset)$('channel-list').scrollTop=0;renderRows();
-  planNeighbors(lastStatus);
 }
 async function loadCatalog(background=false) {
   const serial=++catalogRequest,selection=tuneSerial,wasTuning=!!pendingTune;
@@ -111,7 +115,7 @@ async function loadCatalog(background=false) {
 }
 async function play(c,route=0,replay=null,sourceId=catalogSource) {
   if(!c)throw new Error('频道已变更，请重新选择');
-  const serial=++tuneSerial;pendingTune=serial;if(typeof beginLoading==='function')beginLoading();refreshViewport();message(replay?'正在连接回看…':'正在连接频道…');
+  const serial=++tuneSerial;pendingTune=serial;loadingOverlay.cancel();refreshViewport();message(replay?'正在连接回看…':'正在连接频道…');
   let key;
   try {
     const resumeArchive=!!replay&&sourceId!==catalogSource;
@@ -133,7 +137,7 @@ async function play(c,route=0,replay=null,sourceId=catalogSource) {
   if(serial!==tuneSerial)return false;
   pendingTune=0;session=key;
   showPlayingChannel(c,route,replay?{...replay,id:c.id,route,returnAttempted:false}:null,sourceId);
-  refreshViewport();message('正在等待媒体画面');schedulePoll(80);return true;
+  refreshViewport();message('正在等待媒体画面');schedulePoll(35);return true;
 }
 function showPlayingChannel(c,route,replay,source=catalogSource){
   watching=c.id?{source,channel:c}:null;
@@ -146,18 +150,20 @@ function showPlayingChannel(c,route,replay,source=catalogSource){
   for(const row of $('channel-rows').children)row.classList.toggle('selected',row.dataset.channelId===current);
 }
 async function action(action,value=0) {
+  const serial=tuneSerial;
   const key=await call('control',{session,action,value});
   if(action==='mute'||action==='volume'){
     if(typeof revealViewControls==='function')revealViewControls();
     return poll(true);
   }
+  if(serial!==tuneSerial||key.generation<session.generation)return;
   session=key;
   if(action==='stop'){
     ++tuneSerial;pendingTune=0;loadingOverlay.cancel();subtitleWanted=false;activePlayback=false;
     watching=null;setReplay(null);updateProgrammeProgress();$('empty-player').hidden=false;refreshViewport();
   }
 }
-let switchCursor=null,neighborDirection=1,neighborTimer;
+let switchCursor=null;
 function adjacent(list,index,delta){
   if(!list.length)return;
   if(index<0)return delta<0?list.at(-1):list[0];
@@ -168,33 +174,9 @@ function switchChannel(delta){
   const base=pendingTune&&switchCursor?.serial===pendingTune&&switchCursor.source===catalogSource?switchCursor.id:current;
   const next=adjacent(filtered,filtered.findIndex(c=>c.id===base),delta);
   if(!next)return;
-  neighborDirection=delta;
   const task=playListedChannel(next);
   switchCursor={id:next.id,serial:pendingTune,source:catalogSource};
   return task;
-}
-function neighborIds(list,id,direction,mode){
-  if(list.length<2||!['direction','both'].includes(mode))return [];
-  const index=list.findIndex(c=>c.id===id);
-  if(index<0)return [];
-  const steps=mode==='both'?[direction,-direction]:[direction];
-  return [...new Set(steps.map(step=>adjacent(list,index,step).id))].filter(next=>next!==id);
-}
-function planNeighbors(data){
-  clearTimeout(neighborTimer);
-  const cache=data?.neighbors,p=data?.playback;
-  if(!cache||cache.mode==='off'||!activePlayback||!current||pendingTune||activeReplay||data.audioOnly||
-     watching?.source!==catalogSource||watching.channel.id!==current||extraPanes.length||
-     p?.phase!=='playing'||p.buffering||p.paused||p.ended||data.session.generation!==session.generation||data.session.epoch!==session.epoch)return;
-  const ids=neighborIds(filtered,current,neighborDirection,cache.mode);
-  if(ids.length===cache.planned.length&&ids.every((id,i)=>id===cache.planned[i]))return;
-  const request={session,sourceId:catalogSource,current,ids},serial=tuneSerial;
-  // Only spend connections once the viewer settles on a channel/filter.
-  neighborTimer=setTimeout(()=>{
-    if(serial!==tuneSerial||pendingTune||extraPanes.length||catalogSource!==request.sourceId||current!==request.current)return;
-    // Standby failures must never overwrite a foreground playback message.
-    void call('sync_neighbors',request).catch(()=>{});
-  },350);
 }
 function updateProgrammeProgress(playback,now=Date.now()/1000){
   const bar=$('programme-progress'),c=playingChannel();
@@ -218,12 +200,7 @@ function time(value) {const s=Math.floor(Math.max(0,value||0));return `${Math.fl
 function diagnosticRow(label,value){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=String(value??'—');$('diagnostics').append(dt,dd);}
 function renderDiagnostics(data) {
   const p=data.playback||{};$('diagnostics').replaceChildren();
-  const cache=data.neighbors;
-  if(cache){
-    const mode={off:'关闭',direction:'沿切台方向',both:'上一台和下一台'}[cache.mode];
-    diagnosticRow('直播预缓存',cache.mode==='off'?mode:`${mode} · 就绪 ${cache.ready.length} 台 · 准备中 ${cache.loading} 台${cache.hit?' · 本次切台已命中':''}`);
-  }
-  [['应用版本','2.0.0 · 开发预览'],['播放状态',p.phase||'内核不可用'],['会话代次',`${data.session.generation} / epoch ${data.session.epoch}`],['视频编码',p.codec||'—'],['分辨率',p.width?`${p.width} × ${p.height}`:'—'],['实际硬解',p.hwdec||'尚无信息'],['解码丢帧',p.dropped??'—'],['媒体位置',time(p.position)],['数据模式',data.portable?'便携（当前 Windows 用户保护）':'系统用户目录 · VvU3-V2'],['AI 进程',data.aiEnabled?'已启动':'未启动'],['错误',data.initialError||p.error||'无']].forEach(([a,b])=>diagnosticRow(a,b));
+  [['应用版本','2.0.1 · 开发预览'],['播放状态',p.phase||'内核不可用'],['会话代次',`${data.session.generation} / epoch ${data.session.epoch}`],['视频编码',p.codec||'—'],['分辨率',p.width?`${p.width} × ${p.height}`:'—'],['实际硬解',p.hwdec||'尚无信息'],['解码丢帧',p.dropped??'—'],['媒体位置',time(p.position)],['数据模式',data.portable?'便携（当前 Windows 用户保护）':'系统用户目录 · VvU3-V2'],['AI 进程',data.aiEnabled?'已启动':'未启动'],['错误',data.initialError||p.error||'无']].forEach(([a,b])=>diagnosticRow(a,b));
 }
 function poll(fresh=false) {
   if(!invoke)return Promise.resolve();
@@ -236,14 +213,14 @@ async function readStatus() {
     const data=await call('status');
     if(serial!==tuneSerial||pendingTune)return;
     if(data.session.generation<session.generation || (data.session.generation===session.generation&&data.session.epoch<session.epoch))return;
+    const wasReady=videoReady();
     lastStatus=data;session=data.session;
-    if(typeof updateLoading==='function')updateLoading(data);
+    if(wasReady!==videoReady())refreshViewport();
     if(guideRevision>=0 && data.guideRevision!=null && data.guideRevision!==guideRevision){
       clearLogoImages();await loadCatalog();
       if(serial!==tuneSerial||pendingTune)return;
     }
     updateCaptions(data);if(typeof updateStudio==='function')updateStudio(data);
-    planNeighbors(data);
     const p=data.playback;$('ai-enabled').checked=data.aiEnabled;setText('storage-mode',data.portable?'便携数据模式':'独立 V2 数据目录');
     if(p){
       const labels={idle:'待播放',loading:'连接中',playing:'播放中',failed:'播放失败'};setText('play-badge',p.paused?'已暂停':p.buffering?'缓冲中':(labels[p.phase]||p.phase));
@@ -258,7 +235,7 @@ async function readStatus() {
       }
       if(activePlayback&&p.phase==='failed'){
         activePlayback=false;$('empty-player').hidden=false;
-        message(activeReplay?.canUseTvod&&!activeReplay.tvod?'回看失败，可在节目单勾选「使用 TVOD 路径」后重试':p.error||'媒体播放失败');refreshViewport();
+        message(activeReplay?'回看线路未能播放，请更换时段或检查来源是否提供该时段的回看':p.error||'媒体播放失败');refreshViewport();
       }
       if(p.ended&&activeReplay&&!activeReplay.returnAttempted&&!pendingTune){
         const c=playingChannel();
@@ -277,7 +254,7 @@ async function readStatus() {
 // Cancel even a hidden guide's outstanding requests before showing the next source.
 function resetSourceView(browse=false){
   ++catalogRequest;clearLogoImages();resetGuideSource();
-  clearTimeout(neighborTimer);switchCursor=null;neighborDirection=1;
+  switchCursor=null;
   if(!browse){
     ++tuneSerial;pendingTune=0;activePlayback=false;subtitleWanted=false;watching=null;
     setReplay(null);loadingOverlay.cancel();
@@ -317,15 +294,49 @@ $('fullscreen').onclick=()=>attempt(toggleFullscreen);$('diagnostics-open').oncl
 $('ai-open').onclick=()=>showDialog('ai-dialog');$('live-tab').onclick=()=>document.querySelectorAll('dialog[open]').forEach(d=>d.close());
 $('ai-enabled').onchange=()=>attempt(async()=>{await call('ai_enable',{enabled:$('ai-enabled').checked});await poll();});
 $('translate').onclick=async()=>{const b=$('translate');b.disabled=true;$('ai-result').textContent='处理中…';try{$('ai-result').textContent=await call('ai_translate',{text:$('ai-text').value});}catch(e){$('ai-result').textContent=errorText(e);}finally{b.disabled=false;}};
-document.addEventListener('keydown',e=>{
-  if(document.querySelector('dialog[open]')||(/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)&&e.target.type!=='range'))return;
+// A seek advances the subtitle epoch. Serialize key taps so even the second
+// event in the same WebView tick uses the first event's returned session.
+let seekWork=Promise.resolve();
+function stepPlayback(seconds){
+  if(!videoReady())return;
+  const serial=tuneSerial,generation=session.generation;
+  seekWork=seekWork.then(()=>{
+    if(serial!==tuneSerial||generation!==session.generation||!videoReady())return;
+    return attempt(async()=>{await action('seek',seconds);schedulePoll(65);});
+  });
+  return seekWork;
+}
+let enterTap=null;
+function cancelEnter(){if(enterTap)clearTimeout(enterTap.timer);enterTap=null;}
+window.addEventListener('blur',cancelEnter);
+function playbackKey(e){
+  if(e.defaultPrevented||e.isComposing||e.ctrlKey||e.altKey||e.metaKey||e.shiftKey||
+     document.querySelector('dialog[open]')||e.target.isContentEditable||
+     (/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)&&e.target.type!=='range')){
+    cancelEnter();return;
+  }
+  if(e.key==='Enter'){
+    // A channel or toolbar button often retains focus after a mouse click.
+    // Preserve single-Enter activation, but never run it on a double tap.
+    e.preventDefault();
+    if(e.repeat)return;
+    if(enterTap){cancelEnter();void attempt(toggleFullscreen);return;}
+    const button=e.target.tagName==='BUTTON'?e.target:null;
+    enterTap={timer:setTimeout(()=>{
+      enterTap=null;
+      if(button&&document.activeElement===button&&!document.querySelector('dialog[open]'))button.click();
+    },400)};
+    return;
+  }
+  cancelEnter();
   if(e.target.type==='range'&&e.key.startsWith('Arrow'))return;
   if(e.repeat&&['KeyM','KeyF','F11'].includes(e.code))return;
   if(e.key===' '&&e.target.tagName==='BUTTON')return;
-  const actions={' ':()=>action('pause'),m:()=>action('mute'),M:()=>action('mute'),f:()=>toggleFullscreen(),F:()=>toggleFullscreen(),F11:()=>toggleFullscreen(),ArrowUp:()=>switchChannel(-1),ArrowDown:()=>switchChannel(1),ArrowLeft:()=>action('seek',-10),ArrowRight:()=>action('seek',10)};
+  const actions={' ':()=>action('pause'),m:()=>action('mute'),M:()=>action('mute'),f:()=>toggleFullscreen(),F:()=>toggleFullscreen(),F11:()=>toggleFullscreen(),ArrowUp:()=>switchChannel(-1),ArrowDown:()=>switchChannel(1),ArrowLeft:()=>stepPlayback(-15),ArrowRight:()=>stepPlayback(15)};
   const key=({KeyF:'f',KeyM:'m'})[e.code]||e.key;
-  if(actions[key]){e.preventDefault();attempt(actions[key]);}
-});
+  if(actions[key]){e.preventDefault();return attempt(actions[key]);}
+}
+document.addEventListener('keydown',playbackKey);
 document.addEventListener('DOMContentLoaded',()=>attempt(async()=>{
   // The native preview only handles two actions. Hand input to the real UI
   // after first paint, even if the catalog or programme guide is still busy.
@@ -357,8 +368,8 @@ function schedulePoll(delay){
   pollTimer=setTimeout(async()=>{
     pollTimer=null;await poll();
     if(pollTimer)return;
-    const connecting=activePlayback&&lastStatus?.playback?.phase==='loading';
-    schedulePoll(connecting?180:activePlayback||$('diagnostics-dialog').open?750:2500);
+    const connecting=activePlayback&&!pendingTune&&(!lastStatus||lastStatus.session?.generation!==session.generation||lastStatus.playback?.phase==='loading');
+    schedulePoll(connecting?60:activePlayback||$('diagnostics-dialog').open?750:2500);
   },delay);
 }
 schedulePoll(750);

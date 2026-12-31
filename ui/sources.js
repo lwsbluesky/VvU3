@@ -6,8 +6,6 @@ const sourceDialog=dialog('source-dialog','添加配置',[
  field('profile-name','名称（留空使用地址中的名称）'),'<div id="source-credentials">'+field('profile-user','用户名')+field('profile-password','密码（编辑时留空保留）','password')+'</div>',field('profile-mac','设备 MAC 地址'),
  '<div id="source-text-row"><label>频道内容<textarea id="profile-text" rows="6" placeholder="粘贴订阅链接、直播地址、M3U 或 名称,地址"></textarea></label></div>',
  '<h3>更新与选项</h3>',selectField('profile-update_hours','更新频率',[[0,'不自动更新'],[1,'每小时'],[6,'每 6 小时'],[12,'每 12 小时'],[24,'每天'],[168,'每周']]),
- selectField('profile-neighbor_mode','直播预缓存',[['off','关闭（仅播放当前台）'],['direction','沿切台方向预缓存 1 台'],['both','上一台、下一台各预缓存 1 台']]),
- '<p class="muted">预缓存会持续使用流量，双向模式最多同时播放 3 路。请确认订阅允许多路播放；仅限单连接时保持关闭。</p>',
  checkField('profile-update_on_open','打开时强制更新'),checkField('profile-logos','显示频道台标',true),checkField('profile-subtitles','此直播源允许开启字幕翻译',true),
  '<p class="muted">保存后切换到此订阅源。配置未更改时使用本地频道列表；如需重新获取，请点“刷新”。</p></section><section id="source-advanced" hidden><h3>节目单与请求头</h3>',
  field('profile-epg_url','节目单地址（留空仅自动加载列表自带节目单）'),field('profile-ua','User-Agent（留空使用默认）'),field('profile-referer','Referer（留空不发送）'),
@@ -16,7 +14,7 @@ const sourceDialog=dialog('source-dialog','添加配置',[
   field('profile-catchup_days','回看天数','number','7'),'<p class="muted">未声明模板的 PLTV / TVOD 线路会自动使用 playseek 回看。默认 7 天，填 0 可关闭自动识别。线路自带规则优先。</p></section><p id="source-error" class="feedback" role="status"></p><div class="dialog-footer"><button type="button" id="source-delete" class="primary" hidden>删除配置</button><button type="submit" id="source-save" class="primary">添加并切换</button></div></form>'
 ].join(''),true);
 let sourceId='',sourceData=null,sourceSaving=false,sourceOriginal=null,sourceRequest=0;
-const profileKeys=['url','name','user','password','mac','text','update_hours','update_on_open','logos','subtitles','neighbor_mode','epg_url','ua','referer','extra','epg_shift','replay_shift','catchup','catchup_days'];
+const profileKeys=['url','name','user','password','mac','text','update_hours','update_on_open','logos','subtitles','epg_url','ua','referer','extra','epg_shift','replay_shift','catchup','catchup_days'];
 function sourceKindChanged(){const kind=$('source-kind').value;$('source-address-row').hidden=['blank','clipboard'].includes(kind);$('profile-file').hidden=kind!=='file';$('source-credentials').hidden=kind!=='xtream';$('profile-mac').parentElement.hidden=kind!=='stalker';$('source-text-row').hidden=!['blank','clipboard'].includes(kind);}
 async function fillSourceInput(text){
   const input=await call('classify_source_input',{text});
@@ -111,7 +109,7 @@ function readProfile(){
   return profile;
 }
 async function openSource(kind='url',id=''){
-  const p=id?await call('get_source',{id}):{kind,logos:true,subtitles:true,neighbor_mode:'off',update_hours:0,epg_shift:0,replay_shift:0,catchup_days:7};
+  const p=id?await call('get_source',{id}):{kind,logos:true,subtitles:true,update_hours:0,epg_shift:0,replay_shift:0,catchup_days:7};
   sourceId=id;
   for(const key of profileKeys){const e=$('profile-'+key);if(e.type==='checkbox')e.checked=!!p[key];else e.value=p[key]??'';}
   $('source-kind').value=p.kind||kind;sourceKindChanged();sourceTab(false);
@@ -170,8 +168,8 @@ $('source-form').onsubmit=e=>{
   }
   return sourceJob('正在保存订阅源…',async()=>{
     const count=await call('save_source',{profile});
-    if(active&&profile.name&&changes.every(key=>['name','update_hours','update_on_open','neighbor_mode'].includes(key))){
-      closeEditor();await loadSources();if(changes.includes('neighbor_mode'))await poll(true);sourceFeedback('订阅源已保存');
+    if(active&&profile.name&&changes.every(key=>['name','update_hours','update_on_open'].includes(key))){
+      closeEditor();await loadSources();sourceFeedback('订阅源已保存');
     }else await sourceAdded(count);
   });
 };

@@ -37,7 +37,7 @@ class RotationTests(unittest.TestCase):
         capture.__enter__()
         self.addCleanup(capture.__exit__, None, None, None)
 
-    def fixture(self, folder, hour, ui=False, version='2.0.0'):
+    def fixture(self, folder, hour, ui=False, version=publisher.VERSION):
         stem = 'VvU3-V' + version + ('-UI' if ui else '')
         portable = folder / ('VvU3-Portable' if ui else stem + '-Portable')
         marker = str(hour).encode()
@@ -209,7 +209,7 @@ class RotationTests(unittest.TestCase):
         release = self.fixture(self.dist, 1)
         manifest = release.files[-1]
         meta = json.loads(manifest.read_text(encoding='utf-8-sig'))
-        for name in ('../outside.exe', 'C:/outside.exe', 'VvU3-V2.0.0-Setup.exe:stream'):
+        for name in ('../outside.exe', 'C:/outside.exe', f'VvU3-V{publisher.VERSION}-Setup.exe:stream'):
             meta['artifacts'][0]['file'] = name
             put(manifest, json.dumps(meta).encode())
             with self.assertRaises(ValueError):

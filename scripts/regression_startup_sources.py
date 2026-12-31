@@ -20,7 +20,7 @@ def measure(d, runs):
     return stats
 
 def configured(d):
-    source=ROOT/'dist/VvU3-V2.0.0-Portable/data'
+    source=ROOT/'dist/VvU3-V2.0.1-Portable/data'
     for name in ['catalog.json','sources.json','guide.json']:
         assert 'protected' in json.loads((source/name).read_bytes())
         shutil.copy2(source/name,d/'data'/name)

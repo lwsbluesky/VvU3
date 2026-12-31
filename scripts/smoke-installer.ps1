@@ -27,7 +27,7 @@ if ($Mode -eq 'Uninstall') {
     $state.uninstalled = $true
     $state.data_preserved = $true
 } else {
-    $installer = Join-Path $root 'dist/VvU3-V2.0.0-Setup.exe'
+    $installer = Join-Path $root 'dist/VvU3-V2.0.1-Setup.exe'
     $process = Start-Process -FilePath $installer -ArgumentList @('/S','/NS',('/D=' + $destination)) -PassThru -Wait -WindowStyle Hidden
     if ($process.ExitCode -ne 0) { throw "安装失败：$($process.ExitCode)" }
     $files = @{

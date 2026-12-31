@@ -359,7 +359,7 @@ pub async fn test_service(
             "translation" => {
                 // A translation probe must work before speech recognition is configured.
                 settings.asr_mode = "offline".into();
-                "translate"
+                "translate_live"
             }
             "recognition" => {
                 settings.check_recognition()?;
@@ -387,7 +387,7 @@ pub async fn test_service(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../runtime/test-greeting.wav")
         };
-        if operation != "translate" && !sample.is_file() {
+        if operation != "translate_live" && !sample.is_file() {
             return Err("测试语音文件缺失".into());
         }
         let mut worker =
@@ -396,8 +396,13 @@ pub async fn test_service(
             id: 1,
             session: Default::default(),
             operation: operation.into(),
-            text: "Hello, VVU3!".into(),
-            audio_path: if operation != "translate" {
+            text: if operation == "translate_live" && settings.target_language == "en" {
+                "你好，VVU3！"
+            } else {
+                "Hello, VVU3!"
+            }
+            .into(),
+            audio_path: if operation != "translate_live" {
                 Some(sample.to_string_lossy().into_owned())
             } else {
                 None
@@ -417,7 +422,7 @@ pub async fn test_service(
             return Err("服务已响应，但没有返回测试文字".into());
         }
         Ok(format!(
-            "连接成功：你好，VVU3！\n服务返回：{}",
+            "连接成功，服务返回：{}",
             text.chars().take(500).collect::<String>()
         ))
     })

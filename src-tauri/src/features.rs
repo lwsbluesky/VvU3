@@ -1,8 +1,6 @@
 use super::{storage, Shared};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     fs,
     io::Read,
     path::PathBuf,
@@ -35,6 +33,8 @@ pub struct Settings {
     pub ai_model: String,
     pub ai_key: String,
     pub translate_subtitles: bool,
+    pub target_language: String,
+    pub skip_target_language: bool,
     pub logo_template: String,
     pub asr_mode: String,
     pub offline_model: String,
@@ -42,6 +42,8 @@ pub struct Settings {
     pub language_action: String,
     pub subtitle_size: u32,
     pub subtitle_margin: u32,
+    pub subtitle_height: u32,
+    pub subtitle_width: u32,
     pub subtitle_color: String,
     pub subtitle_original_color: String,
     pub subtitle_align: String,
@@ -65,6 +67,8 @@ impl Default for Settings {
             ai_model: std::env::var("VVU3_AI_MODEL").unwrap_or_default(),
             ai_key: std::env::var("VVU3_AI_KEY").unwrap_or_default(),
             translate_subtitles: true,
+            target_language: "auto".into(),
+            skip_target_language: false,
             logo_template: String::new(),
             asr_mode: "online".into(),
             offline_model: "base".into(),
@@ -72,6 +76,8 @@ impl Default for Settings {
             language_action: "prompt".into(),
             subtitle_size: 28,
             subtitle_margin: 30,
+            subtitle_height: 20,
+            subtitle_width: 90,
             subtitle_color: "#74e4cf".into(),
             subtitle_original_color: "#ffffff".into(),
             subtitle_align: "center".into(),
@@ -98,7 +104,7 @@ pub struct Features {
     pub guide: Mutex<Guide>,
     pub guide_ready: AtomicBool,
     pub guide_status: Mutex<String>,
-    pub logos: Mutex<HashMap<String, String>>,
+    logos: crate::logos::Cache,
 }
 impl Features {
     pub fn load(dir: PathBuf, source_id: String) -> Result<Self, String> {
@@ -118,7 +124,7 @@ impl Features {
             guide_ready: AtomicBool::new(guide_ready),
             dir,
             guide_status: Mutex::new("尚未刷新节目单".into()),
-            logos: Mutex::new(HashMap::new()),
+            logos: crate::logos::Cache::default(),
         })
     }
     // Caller holds the model lock, so get_catalog/get_guide cannot see new channels
@@ -133,7 +139,6 @@ impl Features {
         };
         self.guide_ready.store(true, Ordering::Release);
         self.guide_revision.fetch_add(1, Ordering::Release);
-        self.logos.lock().map_err(|_| "台标缓存不可用")?.clear();
         *self.guide_status.lock().map_err(|_| "节目单不可用")? = if source.is_some_and(|p| {
             self.settings
                 .lock()
@@ -212,6 +217,10 @@ pub fn save_settings(state: State<'_, Shared>, mut settings: Settings) -> Result
     if !["online", "offline"].contains(&settings.asr_mode.as_str())
         || !(12..=72).contains(&settings.subtitle_size)
         || settings.subtitle_margin > 240
+        || !(1..=100).contains(&settings.subtitle_height)
+        || !(1..=100).contains(&settings.subtitle_width)
+        || (settings.target_language != "auto"
+            && vvu3_core::translation::Target::fixed(&settings.target_language).is_none())
         || !["left", "center", "right"].contains(&settings.subtitle_align.as_str())
         || !["top", "center", "bottom"].contains(&settings.subtitle_position.as_str())
         || !["above", "below", "translation_only"].contains(&settings.subtitle_order.as_str())
@@ -269,7 +278,6 @@ pub fn save_settings(state: State<'_, Shared>, mut settings: Settings) -> Result
     settings.keep_saved_keys(&old);
     settings.recognition_service()?;
     storage::save_value(&state.features.dir, "settings.json", &settings)?;
-    let logos_changed = settings.logo_template != old.logo_template;
     let guide_changed = settings.epg_url != old.epg_url && !settings.epg_url.is_empty();
     // Saving only the journal preference must not restart ASR or cancel a translation.
     old.record_captions = settings.record_captions;
@@ -288,11 +296,6 @@ pub fn save_settings(state: State<'_, Shared>, mut settings: Settings) -> Result
         state.captions.revision.fetch_add(1, Ordering::Release);
         crate::captions::refresh(state.inner());
     }
-    if logos_changed {
-        if let Ok(mut logos) = state.features.logos.lock() {
-            logos.clear();
-        }
-    }
     Ok(())
 }
 pub fn validate_http(value: &str) -> Result<(), String> {
@@ -304,7 +307,6 @@ pub fn validate_http(value: &str) -> Result<(), String> {
     }
 }
 fn fetch(value: &str, max: usize) -> Result<Vec<u8>, String> {
-    validate_http(value)?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(25))
         .redirect(reqwest::redirect::Policy::limited(4))
@@ -388,12 +390,6 @@ pub fn import_guide_expected(
         .guide_status
         .lock()
         .map_err(|_| "节目单状态不可用")? = format!("已载入 {count} 条节目");
-    state
-        .features
-        .logos
-        .lock()
-        .map_err(|_| "台标缓存不可用")?
-        .clear();
     Ok(count)
 }
 pub fn refresh_guide_blocking(state: &super::AppState, manual: bool) -> Result<usize, String> {
@@ -542,6 +538,57 @@ fn replay_clock(features: &Features, profile_shift: i32) -> Result<(i32, i32), S
         settings.epg_timezone_minutes,
     ))
 }
+// Try the selected line first. Only an inferred PLTV rule may synthesize a
+// TVOD variant. Other lines must independently pass the same window checks.
+fn archive_routes(
+    routes: &[vvu3_core::Route],
+    preferred: Option<usize>,
+    tvod: bool,
+    days: u32,
+    p: &Programme,
+    now: i64,
+    clock: (i32, i32),
+) -> Result<Vec<vvu3_core::Route>, String> {
+    let mut result = Vec::<vvu3_core::Route>::new();
+    let mut error = "此频道没有可用回看线路".to_owned();
+    let indices = preferred
+        .filter(|&i| i < routes.len())
+        .into_iter()
+        .chain((0..routes.len()).filter(|i| Some(*i) != preferred));
+    for i in indices {
+        let Some(rule) = routes[i].replay_rule(days) else {
+            continue;
+        };
+        for variant in std::iter::once(tvod).chain((!tvod && rule.can_use_tvod).then_some(true)) {
+            let url = match rule.url(p, now, clock.0, clock.1, variant) {
+                Ok(url) => url,
+                Err(reason) => {
+                    error = reason;
+                    break;
+                }
+            };
+            if result
+                .iter()
+                .any(|r| r.url == url && r.headers == rule.route.headers)
+            {
+                continue;
+            }
+            result.push(vvu3_core::Route {
+                url,
+                ..rule.route.clone()
+            });
+            // Bound decoder retries even for badly merged channel lists.
+            if result.len() == 4 {
+                return Ok(result);
+            }
+        }
+    }
+    if result.is_empty() {
+        Err(error)
+    } else {
+        Ok(result)
+    }
+}
 #[tauri::command(async)]
 pub fn replay(
     state: State<'_, Shared>,
@@ -587,28 +634,18 @@ pub fn replay(
         title: String::new(),
         description: String::new(),
     };
-    let mut error = "此频道没有可用回看线路".to_string();
-    let mut routes = c.routes.iter().enumerate().collect::<Vec<_>>();
-    routes.sort_by_key(|(index, _)| Some(*index) != preferred);
-    let route = routes
-        .into_iter()
-        .filter_map(|(_, r)| r.replay_rule(model.replay_days))
-        .find_map(
-            |rule| match rule.url(&p, now, shift, timezone, tvod.unwrap_or(false)) {
-                Ok(url) => Some(vvu3_core::Route {
-                    url,
-                    ..rule.route.clone()
-                }),
-                Err(reason) => {
-                    error = reason;
-                    None
-                }
-            },
-        )
-        .ok_or_else(|| error)?;
+    let routes = archive_routes(
+        &c.routes,
+        preferred,
+        tvod.unwrap_or(false),
+        model.replay_days,
+        &p,
+        now,
+        (shift, timezone),
+    )?;
     super::stop_for_switch(&state, &mut model)?;
-    let key = super::play_route(&mut model, &route, None)?;
-    station.archive = Some(route);
+    let key = super::play_archive(&mut model, &routes)?;
+    station.archive = Some(routes);
     model.playing = Some(station);
     model.catalog.current = Some(id);
     Ok(key)
@@ -617,22 +654,22 @@ pub fn replay(
 pub async fn channel_logo(state: State<'_, Shared>, id: String) -> Result<String, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let c = state
-            .model
-            .lock()
-            .map_err(|_| "频道不可用")?
+        let model = state.model.lock().map_err(|_| "频道不可用")?;
+        if !model.profile_logos {
+            return Ok(String::new());
+        }
+        let c = model
             .catalog
             .channels
             .iter()
             .find(|c| c.id == id)
-            .cloned()
             .ok_or("频道不存在")?;
         let mut source = state
             .features
             .guide
             .lock()
             .map_err(|_| "节目单不可用")?
-            .logo_for(&c);
+            .logo_for(c);
         if source.is_empty() {
             let template = state
                 .features
@@ -659,35 +696,11 @@ pub async fn channel_logo(state: State<'_, Shared>, id: String) -> Result<String
         if source.is_empty() {
             return Ok(String::new());
         }
-        let cache_key = vvu3_core::stable_id(&source);
-        if let Some(value) = state
-            .features
-            .logos
-            .lock()
-            .map_err(|_| "台标缓存不可用")?
-            .get(&cache_key)
-        {
-            return Ok(value.clone());
-        }
-        let bytes = fetch(&source, 1024 * 1024)?;
-        let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            "image/png"
-        } else if bytes.starts_with(&[255, 216, 255]) {
-            "image/jpeg"
-        } else if bytes.starts_with(b"GIF8") {
-            "image/gif"
-        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-            "image/webp"
-        } else {
-            return Err("台标须为 PNG/JPEG/GIF/WebP 图片".into());
-        };
-        let value = format!("data:{kind};base64,{}", STANDARD.encode(bytes));
-        let mut cache = state.features.logos.lock().map_err(|_| "台标缓存不可用")?;
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(cache_key, value.clone());
-        Ok(value)
+        drop(model);
+        validate_http(&source)?;
+        state.features.logos.get(&state.features.dir, &source, || {
+            fetch(&source, crate::logos::MAX_IMAGE)
+        })
     })
     .await
     .map_err(|_| "台标任务失败")?
@@ -696,6 +709,55 @@ pub async fn channel_logo(state: State<'_, Shared>, id: String) -> Result<String
 #[cfg(test)]
 mod guide_tests {
     use super::*;
+
+    #[test]
+    fn replay_order_respects_templates_windows_and_manual_tvod() {
+        use vvu3_core::Route;
+        let now = 1_800_000_000;
+        let p = Programme {
+            start: now - 172800,
+            end: now - 171000,
+            title: String::new(),
+            description: String::new(),
+        };
+        let auto = Route {
+            url: "https://example.invalid/PLTV/a?quality=hd".into(),
+            ..Default::default()
+        };
+        let template = Route {
+            url: "https://example.invalid/PLTV/b".into(),
+            catchup_mode: "append".into(),
+            catchup_days: 3,
+            catchup: "?begin={utc}".into(),
+            ..Default::default()
+        };
+        let expired = Route {
+            catchup_days: 1,
+            url: "https://example.invalid/PLTV/expired".into(),
+            ..Default::default()
+        };
+        let disabled = Route {
+            catchup_mode: "none".into(),
+            url: "https://example.invalid/PLTV/disabled".into(),
+            ..Default::default()
+        };
+        let inputs = [template, expired, disabled, auto.clone(), auto];
+        let run = |preferred, tvod| {
+            archive_routes(&inputs, Some(preferred), tvod, 7, &p, now, (0, 480)).unwrap()
+        };
+        let normal = run(3, false);
+        assert_eq!(normal.len(), 3);
+        assert!(normal[0].url.contains("/PLTV/a?quality=hd&playseek="));
+        assert_eq!(normal[1].url, normal[0].url.replace("/PLTV/", "/TVOD/"));
+        assert!(normal[2]
+            .url
+            .ends_with(&format!("/PLTV/b?begin={}", p.start)));
+        let forced = run(0, true);
+        assert_eq!(forced.len(), 2);
+        assert_eq!(forced[0].url, normal[2].url);
+        assert_eq!(forced[1].url, normal[1].url);
+        assert!(archive_routes(&inputs[1..3], None, false, 7, &p, now, (0, 480)).is_err());
+    }
 
     #[test]
     fn startup_cache_requires_current_owner_and_epoch() {

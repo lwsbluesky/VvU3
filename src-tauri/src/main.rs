@@ -1,18 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ai;
+mod caption_language;
 mod captions;
 mod desktop;
 mod features;
 mod floating;
 mod journal;
+mod logos;
 mod models;
 mod multi;
-mod neighbors;
 mod player;
 mod reservations;
 mod sources;
 mod startup;
 mod storage;
+mod subtitle_layout;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -70,7 +72,7 @@ struct Station {
     source: String,
     channel: Channel,
     subtitles: bool,
-    archive: Option<Route>,
+    archive: Option<Vec<Route>>,
     route: usize,
 }
 impl Station {
@@ -91,7 +93,6 @@ struct Model {
     key: SessionKey,
     initial_error: Option<String>,
     audio_only: bool,
-    neighbors: neighbors::Cache,
     pub profile_logos: bool,
     pub profile_subtitles: bool,
     pub epg_shift: i32,
@@ -215,8 +216,6 @@ fn status(state: State<'_, Shared>) -> Result<serde_json::Value, String> {
     state
         .captions
         .expire_preload(playback.ended || playback.phase == "failed");
-    let session = m.key;
-    let neighbors = m.neighbors.observe(&playback, session);
     let enabled = state.ai.try_lock().map(|a| a.is_some()).unwrap_or(true);
     let auto_captions = state
         .features
@@ -234,7 +233,7 @@ fn status(state: State<'_, Shared>) -> Result<serde_json::Value, String> {
         .map_err(|_| "字幕状态不可用")?
         .clone();
     Ok(
-        serde_json::json!({"neighbors":neighbors,"playback":playback,"videoId":desktop::video_id(m.video),"session":m.key,"initialError":m.initial_error,"aiEnabled":enabled,"captions":caption,"audioOnly":m.audio_only,"autoCaptions":auto_captions,"captionRevision":caption_revision,"profileSubtitles":m.subtitles_allowed(),"guideRevision":state.features.guide_revision.load(std::sync::atomic::Ordering::Acquire),"guideReady":state.features.guide_ready.load(std::sync::atomic::Ordering::Acquire),"portable":std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.join("portable.flag").exists())).unwrap_or(false)}),
+        serde_json::json!({"playback":playback,"videoId":desktop::video_id(m.video),"session":m.key,"initialError":m.initial_error,"aiEnabled":enabled,"captions":caption,"audioOnly":m.audio_only,"autoCaptions":auto_captions,"captionRevision":caption_revision,"profileSubtitles":m.subtitles_allowed(),"guideRevision":state.features.guide_revision.load(std::sync::atomic::Ordering::Acquire),"guideReady":state.features.guide_ready.load(std::sync::atomic::Ordering::Acquire),"portable":std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.join("portable.flag").exists())).unwrap_or(false)}),
     )
 }
 fn replace_catalog(
@@ -257,8 +256,6 @@ fn replace_catalog(
         m.key.tune();
     }
     let count = next.channels.len();
-    m.neighbors
-        .configure(profile.map(|p| p.neighbor_mode).unwrap_or_default());
     m.catalog = next;
     if let Some(p) = profile {
         m.source.clone_from(&p.id);
@@ -435,13 +432,15 @@ fn ensure_player(m: &mut Model) -> Result<&mut player::Player, String> {
 // Retire the old decoder before portal/HLS lookups, without changing the
 // viewer's mute or volume preferences. A failed lookup must leave it stopped.
 fn stop_for_switch(state: &AppState, m: &mut Model) -> Result<(), String> {
-    m.neighbors.clear();
-    state.captions.stop();
+    // Stop the audible stream before AI teardown.
+    let stopped = m
+        .player
+        .as_mut()
+        .map(|p| p.control("stop", 0.0))
+        .transpose();
     m.playing = None;
-    if let Some(player) = &mut m.player {
-        player.control("stop", 0.0)?;
-    }
-    Ok(())
+    state.captions.stop();
+    stopped.map(|_| ())
 }
 fn play_route(
     m: &mut Model,
@@ -451,6 +450,17 @@ fn play_route(
     m.key.tune();
     let player = ensure_player(m)?;
     if let Err(error) = player.load_resolved(route, hls) {
+        let _ = player.control("stop", 0.0);
+        return Err(error);
+    }
+    Ok(m.key)
+}
+// Archive retries stay inside one decoder/session. Never apply live-edge HLS
+// optimizations to a time-selected stream, including a reconnect while browsing.
+fn play_archive(m: &mut Model, routes: &[Route]) -> Result<SessionKey, String> {
+    m.key.tune();
+    let player = ensure_player(m)?;
+    if let Err(error) = player.load_archive(routes) {
         let _ = player.control("stop", 0.0);
         return Err(error);
     }
@@ -490,37 +500,29 @@ async fn tune(
                     .cloned()
                     .ok_or("播放选择已变更")?
             };
-            let target = if resume {
-                station.archive.clone().ok_or("回看已结束")?
-            } else {
-                station.archive = None;
-                station.route = route;
-                station
-                    .channel
-                    .routes
-                    .get(route)
-                    .cloned()
-                    .ok_or("线路已不存在")?
-            };
-            if !resume && neighbors::promote(&state, &mut m, &station) {
-                // Just like a cold tune, commit only the selected channel, never a standby.
-                if let Err(error) = storage::save_selection(&m.dir, &id) {
-                    stop_for_switch(&state, &mut m)?;
-                    m.key.tune();
-                    return Err(error);
-                }
-                return Ok(m.key);
+            if resume {
+                let archive = station.archive.as_deref().ok_or("回看已结束")?;
+                stop_for_switch(&state, &mut m)?;
+                let key = play_archive(&mut m, archive)?;
+                m.catalog.current = station.selected(&m.source, &m.catalog);
+                m.playing = Some(station);
+                return Ok(key);
             }
+            station.archive = None;
+            station.route = route;
+            let target = station
+                .channel
+                .routes
+                .get(route)
+                .cloned()
+                .ok_or("线路已不存在")?;
             stop_for_switch(&state, &mut m)?;
             (target, station, m.key)
         };
-        // Load a local recognizer in parallel with tuning, not on the first spoken word.
-        let warm = if station.subtitles {
-            captions::preload_sense(&state)
-        } else {
-            None
-        };
         let target = sources::resolve(&state, &target, &station.source)?;
+        if ticket != state.tune_request.load(Ordering::Acquire) {
+            return Err("播放选择已变更".into());
+        }
         let hls = sources::redirected_hls(&target);
         let mut m = state.model.lock().map_err(|_| "播放状态不可用")?;
         if ticket != state.tune_request.load(Ordering::Acquire) || m.key != previous_session {
@@ -540,8 +542,18 @@ async fn tune(
             return Err(error);
         }
         m.catalog.current = selected;
-        state.captions.set_preload(warm);
+        let preload = station.subtitles;
         m.playing = Some(station);
+        drop(m);
+        // Begin the media open first, never load a model for a stale lookup.
+        if preload && ticket == state.tune_request.load(Ordering::Acquire) {
+            if let Some(warm) = captions::preload_sense(&state) {
+                let m = state.model.lock().map_err(|_| "播放状态不可用")?;
+                if m.key == key && ticket == state.tune_request.load(Ordering::Acquire) {
+                    state.captions.set_preload(Some(warm));
+                }
+            }
+        }
         Ok(key)
     })
     .await
@@ -606,9 +618,6 @@ fn control(
         .as_mut()
         .ok_or("播放内核不可用")?
         .control(&action, value)?;
-    if matches!(action.as_str(), "stop" | "pause" | "seek") {
-        m.neighbors.clear();
-    }
     if action == "seek" {
         state.captions.stop();
         if let Some(p) = &mut m.player {
@@ -779,7 +788,6 @@ fn main() {
             let (
                 profile_logos,
                 profile_subtitles,
-                neighbor_mode,
                 epg_shift,
                 replay_shift,
                 replay_days,
@@ -793,7 +801,6 @@ fn main() {
                         (
                             p.logos,
                             p.subtitles,
-                            p.neighbor_mode,
                             p.epg_shift,
                             p.replay_shift,
                             p.catchup_days,
@@ -805,7 +812,6 @@ fn main() {
                         (
                             true,
                             true,
-                            neighbors::Mode::Off,
                             0,
                             0,
                             7,
@@ -852,7 +858,6 @@ fn main() {
                     key: SessionKey::default(),
                     initial_error: load_error,
                     audio_only: false,
-                    neighbors: neighbors::Cache::new(neighbor_mode),
                     profile_logos,
                     profile_subtitles,
                     epg_shift,
@@ -926,7 +931,6 @@ fn main() {
             multi::channel_menu,
             multi::delete_channel,
             multi::clear_channels,
-            neighbors::sync_neighbors,
             multi::multi_add,
             multi::multi_close,
             multi::multi_exit,

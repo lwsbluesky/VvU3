@@ -132,7 +132,8 @@ impl SenseVoice {
             cfg.rate = 16000;
             cfg.features = 80;
             cfg.tokens = tokens.as_ptr();
-            cfg.threads = 4;
+            // Short live hops do not need a four-thread inference pool.
+            cfg.threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(2)) as i32;
             cfg.provider = c"cpu".as_ptr();
             cfg.model_type = c"sense_voice".as_ptr();
             cfg.model = model.as_ptr();

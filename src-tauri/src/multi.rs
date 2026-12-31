@@ -135,7 +135,7 @@ pub async fn multi_add(
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/libmpv-2.dll")
     };
     let result = (|| {
-        let mut m = state.model.lock().map_err(|_| "播放不可用")?;
+        let _model = state.model.lock().map_err(|_| "播放不可用")?;
         let mut panes = state.multi.0.lock().map_err(|_| "多画面不可用")?;
         if source_epoch != state.features.guide_epoch.load(Ordering::Acquire) {
             return Err("直播源已更换".into());
@@ -143,10 +143,9 @@ pub async fn multi_add(
         if panes.len() >= 3 {
             return Err("最多同时播放四个频道".into());
         }
-        m.neighbors.clear();
         let mut player = Player::new(&dll, video)?;
         player.set_property("mute", "yes")?;
-        player.load(&route)?;
+        player.load_resolved(&route, None)?;
         panes.push(Pane {
             player,
             video,
@@ -202,9 +201,7 @@ pub fn multi_focus(
     check_pane(&panes, index, video_id)?;
     handover(&state, &mut m, &mut panes[index - 1])
 }
-// Shared by explicit multi-view and automatic live standbys. Neither path
-// can have two audible decoders, even if applying the new sound state fails.
-pub(crate) fn handover(
+fn handover(
     state: &crate::AppState,
     m: &mut crate::Model,
     p: &mut Pane,
@@ -279,6 +276,7 @@ pub fn layout_videos(
     rects: Vec<Rect>,
     visible: bool,
     show_main: Option<bool>,
+    generation: Option<u64>,
     overlay: Option<Rect>,
     notice: Option<Rect>,
     close_button: Option<Rect>,
@@ -290,7 +288,7 @@ pub fn layout_videos(
     }
     // A tune may be inside libmpv or persisting a large catalog. Do not make
     // the message pump wait on it. The frontend retries only its latest layout.
-    let (main, audio_only, videos) = {
+    let (main, hide_main, videos) = {
         let Ok(m) = state.model.try_lock() else {
             return Ok(false);
         };
@@ -299,7 +297,9 @@ pub fn layout_videos(
         };
         (
             m.video,
-            m.audio_only,
+            m.audio_only
+                || generation.is_some_and(|g| g != m.key.generation)
+                || !m.player.as_ref().is_some_and(Player::started),
             panes.iter().map(|p| p.video).collect::<Vec<_>>(),
         )
     };
@@ -308,7 +308,7 @@ pub fn layout_videos(
         place(
             main,
             r,
-            visible && show_main.unwrap_or(true) && !audio_only,
+            visible && show_main.unwrap_or(true) && !hide_main,
             &overlays,
         );
     }
@@ -335,9 +335,6 @@ pub fn audio_only(state: State<'_, Shared>, enabled: bool) -> Result<(), String>
         .ok_or("内核不可用")?
         .set_property("vid", if enabled { "no" } else { "auto" })?;
     m.audio_only = enabled;
-    if enabled {
-        m.neighbors.clear();
-    }
     Ok(())
 }
 #[tauri::command]
@@ -379,7 +376,6 @@ pub fn delete_channel(state: State<'_, Shared>, id: String) -> Result<(), String
             .find(|c| c.id == id)
             .ok_or("频道不存在")?;
         let key = vvu3_core::channel_key(&c.name, &c.group);
-        m.neighbors.clear();
         if m.catalog.current.as_deref() == Some(&id) {
             state.captions.stop();
             if let Some(p) = m.player.as_mut() {

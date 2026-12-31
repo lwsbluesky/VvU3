@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::State;
-use vvu3_core::{AiRequest, SessionKey};
+use vvu3_core::{translation::isolated_that, AiRequest, SessionKey};
 
 #[derive(Clone, Default, Serialize)]
 pub struct CaptionView {
@@ -32,6 +32,16 @@ pub struct CaptionView {
     pub sequence: u64,
     pub suggested_language: String,
     pub notice: u64,
+}
+fn skipped(reason: &str) -> CaptionView {
+    // Keep the user's subscription active: polls must not restart ASR, and a
+    // settings change or a new station must re-evaluate the language.
+    CaptionView {
+        enabled: true,
+        source: "skipped".into(),
+        status: format!("{reason}与目标语言相同，已跳过语音识别和翻译"),
+        ..Default::default()
+    }
 }
 #[derive(Default)]
 pub struct Captions {
@@ -63,7 +73,9 @@ fn speech_only(settings: &Settings) -> Settings {
 pub fn preload_sense(state: &Shared) -> Option<Preload> {
     let mut speech = {
         let settings = state.features.settings.lock().ok()?;
-        if !settings.translation_ready() {
+        // Track language is not available during tuning. With skipping on,
+        // defer even the local warm-up until the audio track is known.
+        if !settings.translation_ready() || settings.skip_target().is_some() {
             return None;
         }
         speech_only(&settings)
@@ -207,10 +219,21 @@ fn configure(
     }
     p.clear_captions();
     let native = p.prefer_text();
+    let skip = settings.skip_reason(&p.audio_language(), &channel);
+    if let Some(reason) = skip {
+        state.captions.set_preload(None);
+        if !native {
+            state.captions.replace(skipped(reason));
+            return Ok(());
+        }
+        // Preserve a real text track with the selected style, but do not enter
+        // the translator or the usual speech fallback during a gap.
+        settings.translate_subtitles = false;
+    }
     if !native {
         settings.check_recognition()?;
     }
-    let model_pin = if settings.asr_mode == "offline" {
+    let model_pin = if skip.is_none() && settings.asr_mode == "offline" {
         crate::models::acquire(state, &settings.offline_model)
     } else {
         None
@@ -252,6 +275,7 @@ fn configure(
         token,
         key,
         channel,
+        skip,
         settings,
         _model_pin: model_pin,
     };
@@ -333,6 +357,7 @@ struct Session {
     token: u64,
     key: SessionKey,
     channel: String,
+    skip: Option<&'static str>,
     settings: Settings,
 }
 #[derive(Clone)]
@@ -369,12 +394,30 @@ impl Timeline {
     fn find(&mut self, id: u64) -> Option<&mut Prepared> {
         self.0.iter_mut().find(|line| line.cue.id == id)
     }
-    fn due(&mut self, pos: f64) -> Option<Prepared> {
-        if self.0.front()?.cue.start? <= pos {
-            self.0.pop_front()
-        } else {
-            None
+    // The bounded 5.2s prefetch timeline already holds the full cues. Feed
+    // them in order instead of replacing the next line with a future one.
+    fn schedule(&self, tx: &mut Lane<Cue>) {
+        if tx.next.is_none() {
+            tx.next = self
+                .0
+                .iter()
+                .find(|p| {
+                    p.awaiting
+                        && p.reply.is_none()
+                        && !tx.running.as_ref().is_some_and(|(c, _)| c.id == p.cue.id)
+                })
+                .map(|p| p.cue.clone());
         }
+    }
+    fn due(&mut self, pos: f64) -> Option<Prepared> {
+        let head = self.0.front()?;
+        let start = head.cue.start?;
+        // Give a nearly ready pair a brief grace period. Never delay video,
+        // reveal text early, or let a stalled service freeze the transcript.
+        if pos < start || (head.awaiting && head.reply.is_none() && pos < start + 0.60) {
+            return None;
+        }
+        self.0.pop_front()
     }
 }
 // Live closed captions often have an open-ended timestamp and grow by a
@@ -412,6 +455,13 @@ impl Rollup {
             self.screen.clear();
         }
         let duration = pos - self.since;
+        // Wait for the rest of “That …” rather than billing a one-word fragment.
+        if isolated_that(&self.pending) {
+            if pos - self.changed >= 1.8 {
+                self.pending.clear();
+            }
+            return None;
+        }
         let stopped = self.pending.ends_with(['.', '!', '?', '。', '！', '？']);
         if !self.pending.is_empty()
             && (duration >= 2.8
@@ -507,6 +557,14 @@ impl Session {
             },
         );
     }
+    fn translate_cue(&self, text: &str) -> bool {
+        self.settings.translation_ready()
+            && text.chars().any(char::is_alphabetic)
+            && !self
+                .settings
+                .skip_target()
+                .is_some_and(|t| t.matches_cue(text))
+    }
     fn display(&self, cue: &Cue, translated: Option<Result<&str, &str>>) {
         self.draw(cue, translated, false);
     }
@@ -520,7 +578,7 @@ impl Session {
         let Some(player) = model.player.as_mut() else {
             return;
         };
-        let position = player.status().position;
+        let position = player.position();
         if (cue.native && position >= cue.end) || position - cue.end > 10.0 {
             return;
         }
@@ -550,34 +608,28 @@ impl Session {
             view.status = match translated {
                 _ if preview => "本机预览，等待完整语音…".into(),
                 Some(Err(e)) => format!("已保留原文；翻译未完成：{e}"),
-                None if self.settings.translate_subtitles
-                    && cue.text.chars().any(char::is_alphabetic) =>
-                {
-                    "已显示原文，正在翻译…".into()
-                }
+                None if self.translate_cue(&cue.text) => "已显示原文，正在翻译…".into(),
                 _ => "实时字幕已更新".into(),
             };
         });
     }
     fn accept(&self, cue: Cue, tx: &mut Lane<Cue>) {
-        let translatable = cue.text.chars().any(char::is_alphabetic);
-        let translate = self.settings.translation_ready();
+        let translate = self.translate_cue(&cue.text);
         // Timed text follows the track exactly. Speech is presented from the
         // translator lane below, so the next recognition cannot erase a pair
         // just before its translation arrives.
-        if cue.native || !translate || !translatable {
+        if cue.native || !translate {
             self.display(&cue, None);
-        }
-        if !translatable {
-            self.record(&cue, "");
-            return;
         }
         if translate {
             if let Some(skipped) = tx.next.replace(cue) {
                 self.record(&skipped, "");
             }
         } else {
-            if self.settings.translate_subtitles {
+            if self.settings.translate_subtitles
+                && !self.settings.translation_ready()
+                && cue.text.chars().any(char::is_alphabetic)
+            {
                 self.status("已显示原文；请配置文字翻译服务".into());
             }
             self.record(&cue, "");
@@ -591,7 +643,7 @@ impl Session {
             return;
         }
         if let Some(player) = m.player.as_mut() {
-            let _ = player.subtitle("");
+            player.clear_subtitle();
         }
         self.state.captions.update(self.token, |v| {
             v.preview = false;
@@ -652,10 +704,18 @@ impl Session {
         let mut buffered_hops = 0;
         let mut quiet_since = last;
         let mut last_audio = None;
-        let mut shown = Instant::now();
+        let mut check_layout = Instant::now();
+        let mut paused = false;
         while self.active() {
             let fast = sense && !native;
-            std::thread::sleep(Duration::from_millis(if fast { 30 } else { 80 }));
+            let interval = if paused {
+                180
+            } else if fast {
+                50
+            } else {
+                80
+            };
+            std::thread::sleep(Duration::from_millis(interval));
             let (playback, dump, line, cached, busy) = {
                 let Ok(mut model) = self.state.model.lock() else {
                     break;
@@ -666,7 +726,8 @@ impl Session {
                 let Some(player) = model.player.as_mut() else {
                     break;
                 };
-                let playback = player.status();
+                let playback = player.caption_clock();
+                paused = playback.paused;
                 if playback.ended || playback.phase == "failed" {
                     player.clear_captions();
                     break;
@@ -676,13 +737,20 @@ impl Session {
                     check_track = Instant::now() + Duration::from_secs(2);
                 }
                 let line = player.native_line();
-                if line.is_some() && shown.elapsed() > Duration::from_secs(6) && line == current {
+                let resized = Instant::now() >= check_layout && {
+                    check_layout = Instant::now() + Duration::from_millis(250);
+                    player.subtitle_resized()
+                };
+                if resized {
                     self.state.captions.update(self.token, |v| {
                         let _ = player.styled_subtitle(&v.original, &v.translation, &self.settings);
                     });
-                    shown = Instant::now();
                 }
-                let cached = if fast { player.cache_time() } else { None };
+                let cached = if fast && !paused {
+                    player.cache_time()
+                } else {
+                    None
+                };
                 (
                     playback,
                     player.take_excerpt(self.token),
@@ -768,9 +836,27 @@ impl Session {
                 }
             } else if native {
                 if line != current {
+                    // Subtitle renderers can adjust cue end times every frame.
+                    // Reuse the same job when the visible text has not changed.
+                    if let (Some(old), Some(new)) = (&current, &line) {
+                        if old.text == new.text {
+                            for cue in tx
+                                .next
+                                .iter_mut()
+                                .chain(tx.running.iter_mut().map(|(c, _)| c))
+                            {
+                                if cue.id == sequence {
+                                    cue.end =
+                                        new.end.filter(|end| *end > pos).unwrap_or(pos + 60.0);
+                                }
+                            }
+                            current = line.clone();
+                        }
+                    }
+                }
+                if line != current {
                     current = line;
                     if let Some(c) = &current {
-                        shown = Instant::now();
                         sequence += 1;
                         self.accept(
                             Cue {
@@ -789,6 +875,13 @@ impl Session {
                         self.clear_line("native");
                     }
                 }
+            } else if let Some(reason) = self.skip {
+                if reset {
+                    self.state
+                        .captions
+                        .update(self.token, |v| *v = skipped(reason));
+                }
+                continue;
             } else if !has_track && speech.asr_mode == "offline" && !local_ready {
                 self.status("原生字幕轨不可用，请在设置中下载本机模型".into());
                 continue;
@@ -829,7 +922,9 @@ impl Session {
             } else {
                 horizon(pos, cached)
             };
+            // Previews cannot be translated and cost a second local inference.
             let preview = fast
+                && !self.settings.translation_ready()
                 && !retry_at_clock
                 && asr.running.is_none()
                 && timeline.0.is_empty()
@@ -937,6 +1032,22 @@ impl Session {
                     Err(e) => self.status(format!("{e}，将自动重试")),
                     Ok(value) => {
                         let original = value["original"].as_str().unwrap_or("").trim();
+                        // A short pause is sometimes recognized as 那 / 那个,
+                        // which auto-direction turns into a lone “That”. Keep
+                        // real timed text, manual translations and sentences.
+                        let filler = matches!(
+                            original.trim_matches(|c: char| !c.is_alphanumeric()),
+                            "那" | "那个" | "那個"
+                        );
+                        let original = if isolated_that(original)
+                            || (filler
+                                && self.settings.translation_ready()
+                                && matches!(self.settings.target_language.as_str(), "auto" | "en"))
+                        {
+                            ""
+                        } else {
+                            original
+                        };
                         if clip.preview {
                             // A preview never enters translation, journaling or
                             // language detection. Its final reuses the same ID.
@@ -964,6 +1075,24 @@ impl Session {
                                 self.status("等待语音…".into());
                             }
                         } else {
+                            // No reliable metadata at tune time: once an automatic
+                            // recognition identifies the target, stop the lane entirely.
+                            let detected = value["detected_language"].as_str().unwrap_or("");
+                            if (speech.asr_language.is_empty() || value["probed"] == true)
+                                && self.settings.detected_target(detected)
+                            {
+                                if let Ok(mut m) = self.state.model.lock() {
+                                    if self.active() && m.key.accepts(self.key) {
+                                        if let Some(p) = m.player.as_mut() {
+                                            p.clear_captions();
+                                        }
+                                        self.state.captions.update(self.token, |v| {
+                                            *v = skipped("检测到的原声语言")
+                                        });
+                                    }
+                                }
+                                return;
+                            }
                             visible_preview = None;
                             last_audio = Some(clip.end);
                             if value["probed"] == true || (!local_ready && clip.id % 4 == 0) {
@@ -986,17 +1115,7 @@ impl Session {
                                 cue.start = Some((clip.end - back).max(0.0));
                                 cue.end -=
                                     value["end_back_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
-                                let awaiting = self.settings.translation_ready()
-                                    && original.chars().any(char::is_alphabetic);
-                                if awaiting {
-                                    if let Some(skipped) = tx.next.replace(cue.clone()) {
-                                        if let Some(p) = timeline.find(skipped.id) {
-                                            p.awaiting = false;
-                                        } else {
-                                            self.record(&skipped, "");
-                                        }
-                                    }
-                                }
+                                let awaiting = self.translate_cue(original);
                                 timeline.0.push_back(Prepared {
                                     cue,
                                     awaiting,
@@ -1011,6 +1130,17 @@ impl Session {
             }
             if !self.active() {
                 return;
+            }
+            timeline.schedule(&mut tx);
+            // A late native reply can never be shown on another cue. Drop the
+            // worker (and its in-flight HTTP request) before submitting the new
+            // line. Normal adjacent translations retain their warm connection.
+            if tx.running.as_ref().is_some_and(|(c, _)| {
+                c.native && (c.id != sequence || current.is_none() || pos >= c.end)
+            }) {
+                let (stale, _) = tx.running.take().unwrap();
+                tx.worker = None;
+                self.record(&stale, "");
             }
             if tx.next.as_ref().is_some_and(|c| {
                 if c.native {
@@ -1045,8 +1175,8 @@ impl Session {
                 }
             }
             if sense && !native {
-                // Originals never wait on the network. Early replies wait on the
-                // media clock, not a wall timer; late replies cannot replace a newer cue.
+                // Pair prepared speech and translation on the media clock.
+                // A late reply can only update the matching visible line.
                 if playing {
                     // A fast preview may finish in the preceding silence. Hold
                     // it to the same media clock as final lines, never a timer.
@@ -1062,7 +1192,9 @@ impl Session {
                         }
                     }
                     while let Some(p) = timeline.due(pos) {
-                        if !p.awaiting || p.reply.is_some() {
+                        let in_flight = tx.next.as_ref().is_some_and(|c| c.id == p.cue.id)
+                            || tx.running.as_ref().is_some_and(|(c, _)| c.id == p.cue.id);
+                        if !in_flight {
                             self.record(
                                 &p.cue,
                                 p.reply
@@ -1080,12 +1212,15 @@ impl Session {
                     }
                 }
             } else if (!native || rollup.active) && Instant::now() >= hold_until {
-                // Keep at most one pending cue. Let a slow service catch up for
-                // up to six seconds, then show fresh originals even during outages.
+                // Prefer a pair for 600 ms, then show the original even if the
+                // translation service is slow. Keep only the latest waiting line.
                 let active = tx
                     .running
                     .as_ref()
-                    .filter(|(_, since)| since.elapsed() < Duration::from_secs(6));
+                    .filter(|(_, since)| since.elapsed() < Duration::from_secs(3));
+                if active.is_some_and(|(_, since)| since.elapsed() < Duration::from_millis(600)) {
+                    continue;
+                }
                 if let Some(cue) = active.map(|(cue, _)| cue).or(tx.next.as_ref()) {
                     if cue.id > shown_speech {
                         self.display(cue, None);
@@ -1167,9 +1302,16 @@ mod tests {
                 reply: None,
             });
         }
+        let mut lane = Lane::default();
+        queue.schedule(&mut lane);
+        assert_eq!(lane.next.as_ref().unwrap().id, 1);
+        lane.running = Some((lane.next.take().unwrap(), Instant::now()));
+        queue.schedule(&mut lane);
+        assert_eq!(lane.next.as_ref().unwrap().id, 2);
         queue.find(2).unwrap().reply = Some(Ok("second".into()));
         assert!(queue.due(1.99).is_none());
-        assert_eq!(queue.due(2.0).unwrap().cue.id, 1);
+        assert!(queue.due(2.0).is_none());
+        assert_eq!(queue.due(2.61).unwrap().cue.id, 1);
         assert!(queue.due(2.0).is_none());
         assert!(queue.find(1).is_none());
         assert_eq!(queue.due(4.05).unwrap().reply.unwrap().unwrap(), "second");
@@ -1208,6 +1350,27 @@ mod tests {
         assert_eq!(input(3.0, "is not delayed. Next"), Some("Next".into()));
         assert_eq!(rollup_delta("They are here", "hereafter"), "hereafter");
         assert_eq!(rollup_delta("北京今天", "今天晴朗"), "晴朗");
+    }
+    #[test]
+    fn isolated_fillers_do_not_hide_real_sentences() {
+        for fragment in ["That", "that.", "  THAT… ", "(That!)"] {
+            assert!(isolated_that(fragment));
+        }
+        for words in ["That is true.", "That's", "What", "that 2", "Yes"] {
+            assert!(!isolated_that(words));
+        }
+        let mut r = Rollup::default();
+        let line = |text: &str| NativeLine {
+            text: text.into(),
+            start: None,
+            end: None,
+        };
+        assert!(r.observe(Some(&line("That")), 1.0).is_none());
+        assert!(r.observe(Some(&line("That")), 1.9).is_none());
+        assert_eq!(
+            r.observe(Some(&line("That is right.")), 2.1),
+            Some("That is right.".into())
+        );
     }
     #[test]
     fn stale_controller_cannot_change_new_view() {

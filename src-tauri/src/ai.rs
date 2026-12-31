@@ -156,6 +156,7 @@ impl AiWorker {
             ("VVU3_ASR_LANGUAGE", settings.asr_language.as_str()),
             ("VVU3_AI_ENDPOINT", settings.ai_endpoint.as_str()),
             ("VVU3_AI_MODEL", settings.ai_model.as_str()),
+            ("VVU3_SUBTITLE_TARGET", settings.target_language.as_str()),
             ("VVU3_AI_KEY", settings.ai_key.as_str()),
             (
                 "VVU3_TRANSLATE_SUBTITLES",

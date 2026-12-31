@@ -27,17 +27,22 @@ class Services(Fixture):
                     return  # correct cancellation closed this in-flight request
             if s.audio <= 4:
                 return self.send_error(503)
+            if s.audio == 5:
+                return self.reply(b'{"text":"That..."}', 'application/json')
             return self.reply(b'{"text":"recovered"}', 'application/json')
         assert self.path == '/translate' and 'application/json' in self.headers['Content-Type']
         assert b'RIFF' not in data and b'audio_path' not in data
         original = json.loads(data)['messages'][-1]['content']
         s.text.append(original)
         if original == 'First cue':
-            time.sleep(4.5)
+            time.sleep(7.5)
         translated={'First cue':'第一句','Second cue':'第二句','早上好':'Good morning!','recovered':'已恢复'}[original]
         direction='into English only' if original=='早上好' else 'into Simplified Chinese'
         assert direction in json.loads(data)['messages'][0]['content']
-        self.reply(json.dumps({'choices':[{'message':{'content':translated}}]}).encode(), 'application/json')
+        try:
+            self.reply(json.dumps({'choices':[{'message':{'content':translated}}]}).encode(), 'application/json')
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            if original != 'First cue': raise  # expired native cue was cancelled
 
 
 def run():
@@ -77,7 +82,8 @@ def run():
             wait(lambda:view()['original']=='First cue',3)
             assert not view()['translation']
             wait(lambda:view()['original']=='Second cue',5)
-            until=time.monotonic()+5
+            # The old translation is still sleeping. It cannot block this one.
+            until=time.monotonic()+1.5
             while view()['translation']!='第二句':
                 assert view()['translation']!='第一句' and time.monotonic()<until
                 time.sleep(.035)
@@ -100,17 +106,17 @@ def run():
             start=time.monotonic();toggle(False);toggle(True)
             assert time.monotonic()-start<3
             print('PASS cancel in-flight ASR and reopen immediately',flush=True)
-            deadline=time.monotonic()+29
+            deadline=time.monotonic()+35
             while view()['translation']!='已恢复':
                 v=view()
-                assert v['enabled'] and v['original']!='cancelled'
+                assert v['enabled'] and v['original'] not in ('cancelled','That...')
                 assert time.monotonic()<deadline, (v['status'],server.audio)
                 time.sleep(.1)
-            assert server.audio==5 and 'cancelled' not in server.text
+            assert server.audio==6 and 'cancelled' not in server.text and 'That...' not in server.text
             assert cmd('get_journal')[0]['translation']=='已恢复'
             toggle(False)
             wait(lambda:not any((folder/'data/caption-cache').glob('*')))
-            print('PASS three recognition errors, automatic recovery, journal and cleanup',flush=True)
+            print('PASS three recognition errors, isolated That suppressed, automatic recovery, journal and cleanup',flush=True)
 
 
 if __name__=='__main__':

@@ -49,7 +49,14 @@ pub fn wave(input: &Path) -> Result<Vec<u8>, String> {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/libmpv-2.dll")
     };
     unsafe {
-        let library = Library::new(library_path).map_err(|_| "无法加载本地音频解码库")?;
+        // This worker decodes a new clip every few seconds. Map libmpv once,
+        // but keep the decoder and output file strictly scoped to each clip.
+        static LIBRARY: std::sync::OnceLock<Result<Library, &'static str>> =
+            std::sync::OnceLock::new();
+        let library = LIBRARY
+            .get_or_init(|| Library::new(library_path).map_err(|_| "无法加载本地音频解码库"))
+            .as_ref()
+            .map_err(|e| (*e).to_owned())?;
         let create: unsafe extern "C" fn() -> Handle = *library
             .get(b"mpv_create\0")
             .map_err(|_| "音频解码接口缺失")?;
@@ -79,6 +86,8 @@ pub fn wave(input: &Path) -> Result<Vec<u8>, String> {
             ("ytdl", "no".into()),
             ("terminal", "no".into()),
             ("video", "no".into()),
+            ("sub", "no".into()),
+            ("cache", "no".into()),
             ("ao", "pcm".into()),
             ("ao-pcm-file", output.to_string_lossy().into_owned()),
             ("audio-format", "s16".into()),

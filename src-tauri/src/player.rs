@@ -29,6 +29,78 @@ struct EndFile {
     reason: c_int,
     error: c_int,
 }
+// libmpv can still have events from the last load in the client queue after
+// stop. Only accept playback/EOF for the replacement after its START_FILE.
+#[derive(PartialEq)]
+enum Entry {
+    Stopped,
+    Waiting(i64),
+    Current,
+}
+impl Entry {
+    fn start(&mut self, id: i64) -> bool {
+        match self {
+            Self::Stopped => false,
+            Self::Waiting(expected) if id < *expected => false,
+            _ => {
+                *self = Self::Current;
+                true
+            }
+        }
+    }
+}
+
+const HISTORY_SECONDS: f64 = 30.0 * 60.0;
+#[derive(serde::Deserialize)]
+struct CacheState {
+    #[serde(rename = "seekable-ranges")]
+    ranges: Vec<SeekRange>,
+}
+#[derive(serde::Deserialize)]
+struct SeekRange {
+    start: f64,
+    end: f64,
+}
+
+impl CacheState {
+    // Cache ranges can be disjoint or unordered. Never ask a live demuxer to
+    // fetch a missing segment, or to seek to the exclusive end of the cache.
+    fn target(&self, position: f64, delta: f64) -> Option<f64> {
+        let edge = self.ranges.iter().map(|r| r.end).max_by(f64::total_cmp)?;
+        let earliest = (edge - HISTORY_SECONDS).max(0.0);
+        let wanted = (position + delta).max(earliest);
+        self.ranges
+            .iter()
+            .filter_map(|r| {
+                let low = r.start.max(earliest);
+                let high = r.end - 0.25;
+                if low > high {
+                    return None;
+                }
+                let t = wanted.clamp(low, high);
+                // A key at the edge must never move playback the other way.
+                ((t - position) * delta > 0.0).then_some(t)
+            })
+            .min_by(|a, b| (a - wanted).abs().total_cmp(&(b - wanted).abs()))
+    }
+}
+
+// Compressed packets, not decoded frames. The limits are ceilings, not
+// allocations. mpv lends unused forward capacity to the playback history.
+// An on-disk mpv cache would grow until the channel is closed.
+fn live_budget_mib() -> u64 {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut status) != 0 {
+            return (status.ullAvailPhys / (6 * 1024 * 1024)).clamp(128, 2048);
+        }
+    }
+    512
+}
+
 pub enum HlsKind {
     Variant,
     Media,
@@ -43,9 +115,15 @@ pub struct RedirectedHls {
 // Only a short, rolling fMP4 window can be reopened on a silent preroll stall.
 // A successful restart, stop or a new load drops the entire pending operation.
 const PREROLL_LIMIT: Duration = Duration::from_secs(22);
-struct PendingStart {
-    original: Route,
-    refresh: Option<(Instant, String)>,
+enum PendingStart {
+    Hls {
+        original: Route,
+        refresh: Option<(Instant, String)>,
+    },
+    Archive {
+        remaining: Vec<Route>,
+        deadline: Instant,
+    },
 }
 
 pub struct Excerpt {
@@ -111,6 +189,7 @@ pub struct Player {
     abort: Abort,
     dump: Option<Dump>,
     text_track: Option<TextTrack>,
+    subtitle_canvas: Option<u32>,
     get: Get,
     free: Free,
     destroy: Destroy,
@@ -118,6 +197,9 @@ pub struct Player {
     phase: String,
     error: Option<String>,
     ended: bool,
+    entry: Entry,
+    live: bool,
+    last_seek: Option<(Instant, f64)>,
     startup_fallback: Option<PendingStart>,
     _library: Library,
 }
@@ -185,53 +267,40 @@ impl Player {
     pub fn set_property(&mut self, k: &str, v: &str) -> Result<(), String> {
         self.set(k, v)
     }
+    fn caption_canvas(&self) -> u32 {
+        crate::subtitle_layout::canvas_width(
+            self.property("osd-dimensions/aspect").parse().unwrap_or(0.),
+        )
+    }
+    pub fn subtitle_resized(&self) -> bool {
+        self.subtitle_canvas
+            .is_some_and(|w| w != self.caption_canvas())
+    }
     pub fn styled_subtitle(
         &mut self,
         original: &str,
         translation: &str,
         s: &crate::features::Settings,
     ) -> Result<(), String> {
-        self.set("osd-font-size", &s.subtitle_size.to_string())?;
-        self.set("osd-align-x", &s.subtitle_align)?;
-        self.set("osd-align-y", &s.subtitle_position)?;
-        self.set("osd-margin-y", &s.subtitle_margin.to_string())?;
-        fn text(s: &str) -> String {
-            s.chars()
-                .filter(|c| !c.is_control() || *c == '\n')
-                .take(600)
-                .collect::<String>()
-                .replace('\\', "＼")
-                .replace('{', "｛")
-                .replace('}', "｝")
-                .replace('\n', "\\N")
-                .replace('$', "$$")
-        }
-        fn line(s: &str, color: &str) -> String {
-            let h = color.trim_start_matches('#');
-            let bgr = if h.len() == 6 {
-                format!("{}{}{}", &h[4..6], &h[2..4], &h[0..2])
-            } else {
-                "FFFFFF".into()
-            };
-            format!("{{\\1c&H{bgr}&}}{}", text(s))
-        }
-        let a = line(original, &s.subtitle_original_color);
-        let b = line(translation, &s.subtitle_color);
-        let display = if translation.is_empty() {
-            a
-        } else if original.is_empty() || s.subtitle_order == "translation_only" {
-            b
-        } else if s.subtitle_order == "above" {
-            format!("{b}\\N{a}")
-        } else {
-            format!("{a}\\N{b}")
-        };
+        let width = self.caption_canvas();
+        let display = crate::subtitle_layout::render(width, original, translation, s);
+        // show-text uses mpv's private script resolution, not the viewport.
+        // A dedicated overlay gives libass the exact coordinates we computed.
         self.command(&[
-            "expand-properties",
-            "show-text",
-            &format!("{}{{osd-ass-cc/0}}{display}{}{{osd-ass-cc/1}}", "$", "$"),
-            "8000",
-        ])
+            "osd-overlay",
+            "1",
+            "ass-events",
+            &display,
+            &width.to_string(),
+            &crate::subtitle_layout::HEIGHT.to_string(),
+        ])?;
+        self.subtitle_canvas = Some(width);
+        Ok(())
+    }
+    pub fn clear_subtitle(&mut self) {
+        if self.subtitle_canvas.take().is_some() {
+            let _ = self.command(&["osd-overlay", "1", "none", ""]);
+        }
     }
     pub fn new(path: &Path, wid: isize) -> Result<Self, String> {
         unsafe {
@@ -286,6 +355,12 @@ impl Player {
                 ("osd-font-size", "28".into()),
                 ("osd-margin-y", "30".into()),
                 ("hwdec", "auto-safe".into()),
+                // Bound frame buffers on software fallback and keep TV scaling cheap.
+                ("vd-lavc-threads", "4".into()),
+                ("scale", "bilinear".into()),
+                ("dscale", "bilinear".into()),
+                ("cscale", "bilinear".into()),
+                ("interpolation", "no".into()),
                 // Unselected subtitle packets are discarded on non-seekable inputs.
                 // Decode from file open, but never draw a second set of subtitles.
                 ("subs-fallback", "yes".into()),
@@ -293,6 +368,7 @@ impl Player {
                 ("sub-visibility", "no".into()),
                 ("cache", "yes".into()),
                 ("network-timeout", "12".into()),
+                ("demuxer-termination-timeout", "0".into()),
                 ("demuxer-max-bytes", "64MiB".into()),
                 ("demuxer-max-back-bytes", "16MiB".into()),
                 ("wid", wid.to_string()),
@@ -316,6 +392,7 @@ impl Player {
                 abort,
                 dump: None,
                 text_track: None,
+                subtitle_canvas: None,
                 get,
                 free,
                 destroy,
@@ -323,6 +400,9 @@ impl Player {
                 phase: "idle".into(),
                 error: None,
                 ended: false,
+                entry: Entry::Stopped,
+                live: false,
+                last_seek: None,
                 startup_fallback: None,
                 _library: library,
             })
@@ -352,12 +432,38 @@ impl Player {
         }
     }
     pub fn load(&mut self, route: &Route) -> Result<(), String> {
-        self.load_resolved(route, None)
+        self.open(route, None, false)
+    }
+    pub fn load_archive(&mut self, routes: &[Route]) -> Result<(), String> {
+        let mut last_error = "没有可用回看线路".to_owned();
+        for (i, route) in routes.iter().enumerate() {
+            match self.load(route) {
+                Ok(()) => {
+                    // loadfile only queues an open. Keep alternatives until the
+                    // first PLAYBACK_RESTART, never retry a later error or EOF.
+                    self.startup_fallback = Some(PendingStart::Archive {
+                        remaining: routes[i + 1..].to_vec(),
+                        deadline: Instant::now() + Duration::from_secs(12),
+                    });
+                    return Ok(());
+                }
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
     }
     pub fn load_resolved(
         &mut self,
         route: &Route,
         hls: Option<RedirectedHls>,
+    ) -> Result<(), String> {
+        self.open(route, hls, true)
+    }
+    fn open(
+        &mut self,
+        route: &Route,
+        hls: Option<RedirectedHls>,
+        live: bool,
     ) -> Result<(), String> {
         self.startup_fallback = None;
         vvu3_core::validate_headers(&route.headers)?;
@@ -390,27 +496,49 @@ impl Player {
         self.set("demuxer-lavf-o", &lavf)?;
         self.set("http-header-fields", &headers)?;
         self.set("pause", "no")?;
+        // libmpv snapshots these limits when opening the demuxer. They bound
+        // retained packets, not startup time. Keep fetching this single feed
+        // when the viewer is paused or behind live; no initial cache wait.
+        let live = live && vvu3_core::valid_url(&route.url);
+        let cache = format!("cache-pause-initial=no,cache-secs={},demuxer-hysteresis-secs=0,demuxer-max-bytes={}MiB,demuxer-max-back-bytes=16MiB,demuxer-seekable-cache=yes,demuxer-donate-buffer=yes", HISTORY_SECONDS + 15., live_budget_mib());
         if let Some(hls) = hls {
             // Per-file options: a channel switch must restore native probing for
             // local files, replays, and unrecognized or complex playlists.
             // Skipping discovery can play H.264/AAC but leave the demuxer
             // without dimensions / sample rate. Then dump-cache cannot write
             // a header, even if captions are enabled long after the first frame.
-            const START: &str = "cache-pause-initial=no,demuxer-lavf-probe-info=yes";
+            let start =
+                format!("{cache},demuxer-lavf-probe-info=yes,demuxer-lavf-analyzeduration=1");
             if self
-                .command(&["loadfile", &hls.url, "replace", "-1", START])
+                .command(&["loadfile", &hls.url, "replace", "-1", &start])
                 .is_err()
             {
-                return self.load(route);
+                return self.load_resolved(route, None);
             }
-            self.startup_fallback = Some(PendingStart {
+            self.startup_fallback = Some(PendingStart::Hls {
                 original: route.clone(),
                 refresh: matches!(hls.kind, HlsKind::ShortRanges)
                     .then(|| (Instant::now() + PREROLL_LIMIT, hls.url)),
             });
+        } else if live {
+            let playlist = route
+                .url
+                .split(['?', '#'])
+                .next()
+                .is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"));
+            if playlist {
+                // Limit the amount of media analysed, not the connection timeout.
+                let start = format!("{cache},demuxer-lavf-analyzeduration=1");
+                self.command(&["loadfile", &route.url, "replace", "-1", &start])?;
+            } else {
+                self.command(&["loadfile", &route.url, "replace", "-1", &cache])?;
+            }
         } else {
             self.command(&["loadfile", &route.url, "replace"])?;
         }
+        self.entry = Entry::Waiting(self.property("playlist/0/id").parse().unwrap_or(0));
+        self.live = live;
+        self.last_seek = None;
         self.phase = "loading".into();
         self.error = None;
         self.ended = false;
@@ -516,15 +644,7 @@ impl Player {
     pub fn clear_captions(&mut self) {
         self.restore_text();
         self.cancel_excerpt();
-        let _ = self.subtitle("");
-    }
-    pub fn subtitle(&mut self, text: &str) -> Result<(), String> {
-        let clean: String = text
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\n')
-            .take(600)
-            .collect();
-        self.command(&["show-text", &clean, "6500"])
+        self.clear_subtitle();
     }
     // Read only what the current player has already demuxed. Never open a
     // second channel connection or request more playback buffering for ASR.
@@ -614,16 +734,56 @@ impl Player {
             &path.to_string_lossy(),
         ])
     }
+    pub fn started(&self) -> bool {
+        self.entry == Entry::Current && self.phase == "playing"
+    }
+    fn seek_by(&mut self, delta: f64) -> Result<(), String> {
+        self.drain_events();
+        if !self.started() {
+            return Err("请等待媒体起播".into());
+        }
+        // A previous accurate seek can still be decoding its first GOP. Chain
+        // rapid taps from its requested position, not the old displayed PTS.
+        let position = self
+            .last_seek
+            .filter(|(at, _)| at.elapsed() < Duration::from_millis(800))
+            .map(|(_, t)| t)
+            .unwrap_or_else(|| self.position());
+        // A rolling HLS/TS stream may report a positive, growing duration.
+        // Only session type and mpv's actual seekable ranges describe its DVR.
+        let target = if self.live {
+            serde_json::from_str::<CacheState>(&self.property("demuxer-cache-state"))
+                .ok()
+                .and_then(|cache| cache.target(position, delta))
+                .ok_or(if delta < 0.0 {
+                    "已到可回退的最早时刻"
+                } else {
+                    "已到直播最新时刻"
+                })?
+        } else {
+            let duration = self
+                .property("duration")
+                .parse::<f64>()
+                .unwrap_or(f64::INFINITY);
+            (position + delta).max(0.0).min(duration)
+        };
+        self.command(&["seek", &target.to_string(), "absolute+exact"])?;
+        self.last_seek = Some((Instant::now(), target));
+        Ok(())
+    }
     pub fn control(&mut self, action: &str, value: f64) -> Result<(), String> {
         match action {
             "pause" => self.command(&["cycle", "pause"]),
             "mute" => self.command(&["cycle", "mute"]),
             "volume" => self.set("volume", &value.clamp(0.0, 100.0).to_string()),
-            "seek" => self.command(&["seek", &value.to_string(), "relative"]),
+            "seek" => self.seek_by(value),
             "stop" => {
                 self.startup_fallback = None;
-                self.clear_captions();
+                self.cancel_excerpt();
                 self.command(&["stop"])?;
+                self.entry = Entry::Stopped;
+                self.last_seek = None;
+                self.clear_captions();
                 self.phase = "idle".into();
                 self.error = None;
                 self.ended = false;
@@ -631,6 +791,9 @@ impl Player {
             }
             _ => Err("不支持的播放操作".into()),
         }
+    }
+    pub fn audio_language(&self) -> String {
+        self.property("current-tracks/audio/lang")
     }
     fn property(&self, key: &str) -> String {
         let key = CString::new(key).unwrap();
@@ -648,15 +811,18 @@ impl Player {
         let Some(pending) = self.startup_fallback.as_ref() else {
             return;
         };
+        let deadline = match pending {
+            PendingStart::Hls { refresh, .. } => refresh.as_ref().map(|(time, _)| *time),
+            PendingStart::Archive {
+                remaining,
+                deadline,
+            } => (!remaining.is_empty()).then_some(*deadline),
+        };
         match self.phase.as_str() {
-            "failed" => {} // The optimized URL failed before the first frame.
-            "loading"
-                if pending
-                    .refresh
-                    .as_ref()
-                    .is_some_and(|(deadline, _)| now >= *deadline) =>
-            {
-                // Never throw away a playable buffer, or override a user pause.
+            "failed" => {}
+            // An empty archive is not a successfully finished programme.
+            "idle" if self.ended && matches!(pending, PendingStart::Archive { .. }) => {}
+            "loading" if deadline.is_some_and(|d| now >= d) => {
                 if self.property("pause") == "yes"
                     || self
                         .property("demuxer-cache-duration")
@@ -668,19 +834,28 @@ impl Player {
             }
             _ => return,
         }
-        let pending = self.startup_fallback.take().unwrap();
-        // A refresh requests the current window, not the last segment. Media
-        // cannot arm another refresh; a real open error still gets the original.
-        let retry = if self.phase == "loading" {
-            pending.refresh.map(|(_, url)| RedirectedHls {
-                url,
-                kind: HlsKind::Media,
-            })
-        } else {
-            None
+        let result = match self.startup_fallback.take().unwrap() {
+            PendingStart::Archive { remaining, .. } => self.load_archive(&remaining),
+            PendingStart::Hls { original, refresh } => {
+                // A stalled window gets one refresh; a real open error still
+                // gets the original. The media retry cannot arm another refresh.
+                let retry = if self.phase == "loading" {
+                    refresh.map(|(_, url)| RedirectedHls {
+                        url,
+                        kind: HlsKind::Media,
+                    })
+                } else {
+                    None
+                };
+                match retry {
+                    Some(hls) => self.load_resolved(&original, Some(hls)),
+                    None => self.load_resolved(&original, None),
+                }
+            }
         };
-        if let Err(error) = self.load_resolved(&pending.original, retry) {
+        if let Err(error) = result {
             self.phase = "failed".into();
+            self.ended = false;
             self.error = Some(error);
         }
     }
@@ -689,7 +864,7 @@ impl Player {
     pub fn has_media(&self) -> bool {
         matches!(self.phase.as_str(), "playing" | "loading")
     }
-    pub fn status(&mut self) -> Playback {
+    fn drain_events(&mut self) {
         for _ in 0..100 {
             unsafe {
                 let event = (self.wait)(self.context, 0.0);
@@ -712,17 +887,23 @@ impl Player {
                         }
                     }
                     6 => {
+                        // mpv_event_start_file starts with int64_t playlist_entry_id.
+                        if (*event).data.is_null()
+                            || !self.entry.start(*(*event).data.cast::<i64>())
+                        {
+                            continue;
+                        }
                         self.phase = "loading".into();
                         self.ended = false;
                         self.error = None;
                     }
                     // FILE_LOADED (8) only means tracks are known. Until the
                     // decoder finishes preroll the user is still connecting.
-                    21 => {
+                    21 if self.entry == Entry::Current => {
                         self.startup_fallback = None;
                         self.phase = "playing".into();
                     }
-                    7 => {
+                    7 if self.entry == Entry::Current => {
                         self.phase = "idle".into();
                         if !(*event).data.is_null() {
                             let end = &*((*event).data as *const EndFile);
@@ -741,6 +922,24 @@ impl Player {
             }
         }
         self.recover_startup(Instant::now());
+    }
+    pub fn position(&self) -> f64 {
+        self.property("time-pos").parse().unwrap_or(0.)
+    }
+    // Caption polling should not query codecs, dimensions, drop counts and sound.
+    pub fn caption_clock(&mut self) -> Playback {
+        self.drain_events();
+        Playback {
+            phase: self.phase.clone(),
+            position: self.position(),
+            paused: self.property("pause") == "yes",
+            buffering: self.property("paused-for-cache") == "yes",
+            ended: self.ended,
+            ..Default::default()
+        }
+    }
+    pub fn status(&mut self) -> Playback {
+        self.drain_events();
         let number = |k| self.property(k).parse::<f64>().unwrap_or(0.0);
         Playback {
             phase: self.phase.clone(),
@@ -772,6 +971,44 @@ impl Drop for Player {
 mod network_tests {
     use super::media_proxy;
     use hyper_util::client::proxy::matcher::Matcher;
+    #[test]
+    fn previous_stream_events_cannot_reveal_the_new_host() {
+        use super::Entry;
+        let mut entry = Entry::Waiting(41);
+        assert!(!entry.start(39));
+        assert!(entry != Entry::Current);
+        assert!(entry.start(41));
+        assert!(entry == Entry::Current);
+        assert!(!Entry::Stopped.start(42));
+    }
+    #[test]
+    fn live_seek_uses_the_moving_thirty_minute_window_and_real_cache_bounds() {
+        use super::{CacheState, SeekRange};
+        let mut cache = CacheState {
+            ranges: vec![SeekRange {
+                start: 0.,
+                end: 3600.,
+            }],
+        };
+        let mut pos = 3600.;
+        for _ in 0..120 {
+            pos = cache.target(pos, -15.).unwrap();
+        }
+        assert_eq!(pos, 1800.);
+        assert_eq!(cache.target(pos, -15.), None);
+        assert_eq!(cache.target(pos, 15.), Some(1815.));
+        assert_eq!(cache.target(3598., 15.), Some(3599.75));
+        assert_eq!(cache.target(3600., 15.), None);
+        cache.ranges[0].start = 3593.;
+        assert_eq!(cache.target(3599., -15.), Some(3593.));
+        cache.ranges.push(SeekRange {
+            start: 100.,
+            end: 200.,
+        });
+        assert_eq!(cache.target(3593., -15.), None);
+        cache.ranges.clear();
+        assert_eq!(cache.target(0., -15.), None);
+    }
     #[test]
     fn only_text_tracks_suppress_speech_recognition() {
         for codec in ["subrip", "ass", "webvtt", "mov_text", "eia_608"] {
@@ -826,6 +1063,60 @@ mod network_tests {
         player.control("stop", 0.0).unwrap();
         player.load_resolved(&original, Some(missing())).unwrap();
         player.control("stop", 0.0).unwrap();
+        assert!(player.startup_fallback.is_none());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn archive_watchdog_respects_pause_stop_replacement_and_success() {
+        use super::{PendingStart, Player, Route};
+        use std::{
+            net::TcpListener,
+            path::Path,
+            time::{Duration, Instant},
+        };
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime");
+        let mut player = Player::new(&runtime.join("libmpv-2.dll"), 0).unwrap();
+        player.set_property("ao", "null").unwrap();
+        let sink = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let valid = Route {
+            url: runtime
+                .join("test-greeting.wav")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
+        let stalled = Route {
+            url: format!("http://{}/archive.m3u8", sink.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let choices = [stalled, valid.clone()];
+        let future = Instant::now() + Duration::from_secs(60);
+        player.load_archive(&choices).unwrap();
+        player.set_property("pause", "yes").unwrap();
+        player.recover_startup(future);
+        assert!(
+            matches!(&player.startup_fallback, Some(PendingStart::Archive {remaining, ..}) if remaining.len() == 1)
+        );
+        player.control("stop", 0.0).unwrap();
+        player.recover_startup(future);
+        assert!(player.startup_fallback.is_none() && !player.has_media());
+        player.load_archive(&choices).unwrap();
+        player.load(&valid).unwrap();
+        assert!(player.startup_fallback.is_none());
+        player.control("stop", 0.0).unwrap();
+        player.load_archive(&choices).unwrap();
+        player.recover_startup(future);
+        assert!(
+            matches!(&player.startup_fallback, Some(PendingStart::Archive {remaining, ..}) if remaining.is_empty())
+        );
+        let started = Instant::now();
+        while player.status().position < 0.1 {
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "archive retry did not play"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
         assert!(player.startup_fallback.is_none());
     }
     #[cfg(windows)]
@@ -918,9 +1209,15 @@ mod network_tests {
             ..Default::default()
         };
         let armed = |p: &Player| {
-            p.startup_fallback
-                .as_ref()
-                .is_some_and(|s| s.refresh.is_some())
+            p.startup_fallback.as_ref().is_some_and(|s| {
+                matches!(
+                    s,
+                    super::PendingStart::Hls {
+                        refresh: Some(_),
+                        ..
+                    }
+                )
+            })
         };
         player.load_resolved(&original, Some(stalled())).unwrap();
         let now = Instant::now();

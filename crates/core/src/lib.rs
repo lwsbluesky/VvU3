@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 pub mod guide;
+pub mod translation;
 
 pub const MAX_PLAYLIST: usize = 32 * 1024 * 1024;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

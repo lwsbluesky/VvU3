@@ -67,7 +67,7 @@ channelRows.addEventListener('keydown',e=>{
 });
 document.addEventListener('contextmenu',e=>e.preventDefault());
 
-function animationMarkup(){return '<div class="brand-animation" role="status" aria-live="polite"><img class="companion" src="companion.svg" alt="VVU3，陪伴每一天！"><span class="loading-label">正在连接频道…</span></div>';}
+function animationMarkup(){return '<div class="brand-animation" role="status" aria-live="polite"><img class="companion" src="companion.svg" alt="VVU3，陪伴每一天！"><span class="loading-label">正在准备播放器…</span></div>';}
 const surface=$('video-surface');
 const primarySlot=document.createElement('div');
 primarySlot.id='primary-slot';primarySlot.className='video-slot';
@@ -86,24 +86,13 @@ let zoomed=false,paneWork=Promise.resolve(),paneRevision=0;
 const paneSelections=new Map();
 let lastVideoLayout='',layoutRetry=0;
 const loadingOverlay=createLoadingOverlay({
-  onChange(visible,mode){
+  onChange(visible){
     isLoading=visible;
-    primarySlot.querySelector('.loading-label').textContent=mode==='startup'?'正在准备播放器…':'正在连接频道…';
     primarySlot.classList.toggle('waiting',visible);
     primarySlot.setAttribute('aria-busy',String(visible));
     if(activePlayback)refreshViewport();
-  },
-  async verify(){
-    if(pendingTune)return;
-    // Do not wait for a catalog/guide refresh that happens to be in poll().
-    const serial=tuneSerial,data=await call('status');
-    if(serial===tuneSerial&&!pendingTune&&data.session.generation===session.generation)updateLoading(data);
   }
 });
-function beginLoading(){loadingOverlay.begin({audioOnly:lastStatus?.audioOnly});}
-function updateLoading(data){
-  loadingOverlay.update({active:activePlayback,phase:data.playback?.phase,buffering:data.playback?.buffering,audioOnly:data.audioOnly});
-}
 function layoutStudio(){
   if(!invoke)return;
   const dpr=devicePixelRatio||1;
@@ -112,7 +101,7 @@ function layoutStudio(){
   // hides those windows, not just the HTML under them.
   const slots=zoomed||cinema?[primarySlot]:[...surface.querySelectorAll('.video-slot')];
   const rects=slots.map(rect);
-  const showMain=activePlayback&&!isLoading;
+  const showMain=videoReady()&&!isLoading;
   const visible=(showMain||slots.length>1)&&!document.querySelector('dialog[open]');
   const close=$('view-close');
   close.hidden=!cinema||viewControls.hidden;
@@ -126,8 +115,8 @@ function layoutStudio(){
   const overlay=viewControls.hidden?null:rect(viewControls);
   const closeButton=close.hidden?null:rect(close);
   const notice=$('programme-notices').hidden?null:rect($('programme-notices'));
-  const layout={rects,visible,showMain,overlay,notice,closeButton};
-  const key=JSON.stringify([session.generation,layout]);
+  const layout={generation:session.generation,rects,visible,showMain,overlay,notice,closeButton};
+  const key=JSON.stringify(layout);
   if(key===lastVideoLayout)return;
   lastVideoLayout=key;
   clearTimeout(layoutRetry);
@@ -397,7 +386,7 @@ for(const type of ['click','dblclick'])surface.addEventListener(type,e=>{
   e.preventDefault();videoClick({videoId:Number(cell.dataset.videoId),double:type==='dblclick'});
 });
 for(const id of ['float-window','view-floating'])$(id).onclick=()=>attempt(()=>changeWindow(()=>call('set_floating',{enabled:true})));
-// During loading or audio-only playback there is no native video to drag.
+// During startup or audio-only playback there is no native video to drag.
 document.addEventListener('mousedown',e=>{
   if(!floating||e.button!==0||e.detail>1||e.target.closest('button,input,select,a,dialog'))return;
   if(!e.target.closest('#view-drag,.video-slot'))return;
@@ -416,7 +405,7 @@ new ResizeObserver(refreshViewport).observe(viewControls);
 document.addEventListener('pointermove',()=>{if(cinema)revealViewControls();});
 document.addEventListener('keydown',e=>{
   if(document.querySelector('dialog[open]'))return;
-  if(e.key==='Escape'&&channelsOpen){e.preventDefault();setChannelsOpen(false);return;}
+  if(e.key==='Escape'&&channelsOpen){e.preventDefault();setChannelsOpen(false);if(!cinema)return;}
   if(e.key==='Escape'&&!cinema&&zoomed){e.preventDefault();setZoom(false);return;}
   if(!cinema){if(borderless&&e.key==='Escape')$('picture-only').click();return;}
   if(e.key==='Escape'){e.preventDefault();$('exit-cinema').click();}
@@ -461,17 +450,37 @@ $('news-preset').onclick=()=>{
   $('model-en').value='tiny';
   $('news-help').textContent='已选中文 SenseVoice、英语 Tiny 多语。请在下方下载缺少的模型后保存。上方原声语言填 zh 或 en；留空则由 SenseVoice 自动识别。';
 };
+const translationSwitch=$('setting-translate_subtitles');
+translationSwitch.parentElement.insertAdjacentHTML('afterend',[
+  selectField('setting-target_language','翻译目标语言',[
+    ['auto','自动互译（中文译英语，其他语言译简体中文）'],
+    ...modelLanguages.map(([code,label])=>[code,code==='zh'?'简体中文':label])]),
+  checkField('setting-skip_target_language','原声为目标语言时，跳过语音识别和翻译'),
+  '<p class="muted" id="target-hint"></p>'
+].join(''));
+function updateTargetOptions(){
+  const auto=$('setting-target_language').value==='auto';
+  const skip=$('setting-skip_target_language');
+  skip.disabled=auto||!translationSwitch.checked;
+  $('target-hint').textContent=auto?'选择固定的目标语言后，可跳过同语种频道。'
+    :'优先查看音轨语言，其次参考频道名称和原声语言设置。无法判断时仍会尝试识别。跳过时保留节目自带的文字字幕。';
+}
+$('setting-target_language').onchange=updateTargetOptions;
+translationSwitch.onchange=updateTargetOptions;
 const appearance=document.createElement('section');appearance.innerHTML=[
- '<h3>字幕外观</h3><div class="settings-grid">',field('setting-subtitle_size','字号（12–72）','number',28),field('setting-subtitle_margin','距画面边缘（0–240）','number',30),field('setting-subtitle_color','译文颜色','color','#74e4cf'),field('setting-subtitle_original_color','原文颜色','color','#ffffff'),
- selectField('setting-subtitle_order','译文顺序',[['below','译文在原文下面'],['above','译文在原文上面'],['translation_only','只显示译文']]),selectField('setting-subtitle_align','水平对齐',[['center','居中'],['left','居左'],['right','居右']]),selectField('setting-subtitle_position','显示位置',[['bottom','底部'],['center','中间'],['top','顶部']]),'</div>',
- '<div class="subtitle-preview"><span id="preview-original">Hello, VVU3!</span><span id="preview-translation">你好，VVU3！</span></div>',
+ '<h3>字幕外观</h3><div class="settings-grid">',field('setting-subtitle_size','字号（12–72）','number',28),field('setting-subtitle_margin','上下安全边距（0–240）','number',30),field('setting-subtitle_color','译文颜色','color','#74e4cf'),field('setting-subtitle_original_color','原文颜色','color','#ffffff'),
+ selectField('setting-subtitle_order','译文顺序',[['below','译文在原文下面'],['above','译文在原文上面'],['translation_only','只显示译文']]),selectField('setting-subtitle_align','水平对齐',[['center','居中'],['left','居左'],['right','居右']]),selectField('setting-subtitle_position','显示位置',[['bottom','从底部向上'],['center','固定居中'],['top','从顶部向下']]),'</div><div class="settings-grid">',
+ field('setting-subtitle_height','字幕中心线（画面 %）','number',20),field('setting-subtitle_width','字幕宽度（画面 %）','number',90),'</div>',
+ '<p class="muted">高度和宽度可填 1–100。选“从底部向上”并填 40%，双语字幕就居中显示在距底边 40% 的线上。靠近边缘时自动避让，长字幕按宽度换行。</p>',
+ '<div class="subtitle-preview" aria-label="字幕位置预览"><div id="preview-region"><span id="preview-original">Hello, VVU3!</span><span id="preview-translation">你好，VVU3！</span></div></div>',
  checkField('setting-record_captions','自动保存字幕原文与译文到本地'),'<p class="muted">本地记录使用当前 Windows 用户加密保护。可在“文字记录”中查看和导出；导出的 TXT 是普通文本。</p>',
  '<h3>外观与观看</h3>',selectField('setting-theme','界面外观',[['glass','深色毛玻璃'],['light','浅色毛玻璃'],['dark','纯深色']])
 ].join('');
 const form=$('settings-form');form.insertBefore(appearance,$('settings-save'));
 const providerLabel=document.createElement('label');providerLabel.innerHTML=selectField('setting-ai_provider','翻译服务',[['custom','自定义兼容服务'],['deepseek','DeepSeek'],['openai','OpenAI'],['siliconflow','硅基流动']]);form.insertBefore(providerLabel,$('setting-ai_endpoint').parentElement);
 const asrTest=document.createElement('button');asrTest.type='button';asrTest.className='outline full';asrTest.id='asr-test';asrTest.textContent='测试语音识别连接';$('recognition-options').after(asrTest);const aiTest=document.createElement('button');aiTest.type='button';aiTest.className='outline full';aiTest.textContent='测试翻译连接';aiTest.id='translation-test';$('setting-ai_key').parentElement.after(aiTest);
-const newSettingFields=['asr_mode','offline_model','language_action','subtitle_size','subtitle_margin','subtitle_color','subtitle_original_color','subtitle_align','subtitle_position','subtitle_order','record_captions','theme','ai_provider'];settingFields.push(...newSettingFields);
+for(const key of ['subtitle_height','subtitle_width'])Object.assign($('setting-'+key),{min:'1',max:'100',step:'1',required:true});
+const newSettingFields=['target_language','skip_target_language','subtitle_height','subtitle_width','asr_mode','offline_model','language_action','subtitle_size','subtitle_margin','subtitle_color','subtitle_original_color','subtitle_align','subtitle_position','subtitle_order','record_captions','theme','ai_provider'];settingFields.push(...newSettingFields);
 function updateRecognitionOptions(){
   const mode=$('setting-asr_mode').value;
   const missing=!$('setting-asr_endpoint').value.trim()||!$('setting-asr_model').value.trim();
@@ -491,7 +500,7 @@ openSettings=async function(focusSpeech=false){
   $('news-help').textContent='';
   for(const [lang] of modelLanguages)$('model-'+lang).value=settingsView.language_models?.[lang]||'';
   for(const b of [asrTest,aiTest])b.nextElementSibling.textContent='';
-  applyTheme();updateSubtitlePreview();updateRecognitionOptions();
+  applyTheme();updateSubtitlePreview();updateRecognitionOptions();updateTargetOptions();
   if(focusSpeech){
     $('setting-asr_mode').focus({preventScroll:true});
     $('setting-asr_mode').scrollIntoView({block:'center'});
@@ -501,8 +510,26 @@ openSettings=async function(focusSpeech=false){
 };
 function collectSettings(){const settings={};for(const key of settingFields){const e=$('setting-'+key);settings[key]=e.type==='checkbox'?e.checked:e.type==='number'?Number(e.value):e.value.trim();}settings.language_models={};for(const [lang] of modelLanguages){const v=$('model-'+lang).value;if(v)settings.language_models[lang]=v;}return settings;}
 function applyTheme(){document.body.dataset.theme=settingsView?.theme||'glass';}
-function updateSubtitlePreview(){const a=$('preview-original'),b=$('preview-translation'),container=a.parentElement;a.style.color=$('setting-subtitle_original_color').value;b.style.color=$('setting-subtitle_color').value;container.style.textAlign=$('setting-subtitle_align').value;container.style.fontSize=Math.min(Number($('setting-subtitle_size').value)||28,36)+'px';b.style.order=$('setting-subtitle_order').value==='above'?-1:1;a.hidden=$('setting-subtitle_order').value==='translation_only';}
-for(const key of ['subtitle_color','subtitle_original_color','subtitle_align','subtitle_size','subtitle_order'])$('setting-'+key).oninput=updateSubtitlePreview;
+function updateSubtitlePreview(){
+  const value=key=>$('setting-subtitle_'+key).value;
+  const percent=key=>Math.min(100,Math.max(1,Number(value(key))||1));
+  const w=percent('width'),h=percent('height'),align=value('align'),position=value('position');
+  const a=$('preview-original'),b=$('preview-translation'),region=$('preview-region');
+  a.style.color=value('original_color');b.style.color=value('color');
+  a.hidden=value('order')==='translation_only';b.style.order=value('order')==='above'?-1:1;
+  const lines=a.hidden?1:2;
+  const font=Math.min((Number(value('size'))||28)/7.2,w/4);
+  const line=position==='top'?h:position==='center'?50:100-h;
+  const half=font*lines*1.1/2;
+  const edge=Math.min(50,half+Math.max(3,Number(value('margin'))||0)/7.2);
+  const y=Math.max(edge,Math.min(100-edge,line));
+  $('setting-subtitle_height').disabled=position==='center';
+  Object.assign(region.style,{
+    width:w+'%',height:(2*half)+'%',left:({left:0,center:(100-w)/2,right:100-w}[align]||0)+'%',
+    top:(y-half)+'%',textAlign:align,justifyContent:'center',fontSize:font+'cqh'
+  });
+}
+for(const key of ['color','original_color','align','position','size','order','height','width','margin'])$('setting-subtitle_'+key).oninput=updateSubtitlePreview;
 $('setting-ai_provider').onchange=()=>{const p=$('setting-ai_provider').value;const v={deepseek:['https://api.deepseek.com/chat/completions','deepseek-flash'],openai:['https://api.openai.com/v1/chat/completions','gpt-4.1-mini'],siliconflow:['https://api.siliconflow.cn/v1/chat/completions','deepseek-ai/DeepSeek-V3']}[p];if(v){$('setting-ai_endpoint').value=v[0];$('setting-ai_model').value=v[1];}$('setting-ai_key').value='';$('settings-status').textContent='已填入服务地址和模型示例。请填写对应服务的密钥；模型名可按账号可用列表修改。';};
 form.onsubmit=async e=>{
   e.preventDefault();

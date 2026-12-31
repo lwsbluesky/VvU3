@@ -33,7 +33,7 @@ function rig(options={}){
     return {generation:calls.length,epoch:0};
   };
   const ctx=vm.createContext({window:{__TAURI__:{core:{invoke}},addEventListener(){}},
-    document:{getElementById:get,createElement:element,createDocumentFragment:element,querySelectorAll:selector=>selector==='#guide-rows .reserve'?get('guide-rows').children[0]?.children.flatMap(r=>r.children.filter(b=>b.className==='reserve'))||[]:[],addEventListener(){}},
+    document:{querySelector:()=>null,getElementById:get,createElement:element,createDocumentFragment:element,querySelectorAll:selector=>selector==='#guide-rows .reserve'?get('guide-rows').children[0]?.children.flatMap(r=>r.children.filter(b=>b.className==='reserve'))||[]:[],addEventListener(){}},
     ResizeObserver:class{observe(){}},setInterval(){},setTimeout(){},clearTimeout(){},loadingOverlay:{cancel(){}}
   });
   for(const file of ['app.js','features.js','reservations.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'../ui',file),'utf8'),ctx);
@@ -260,21 +260,6 @@ test('automatic subtitles follow consent, channel generation and manual opt-out,
   data.captions.enabled=true;data.autoCaptions=false;await sync();assert.deepEqual(changes(),[true,false,true,false]);
 });
 
-test('neighbours wrap in the filtered order and never warm the current or a duplicate',()=>{
-  const {ctx}=rig();
-  const list=['a','d','e','h'].map(id=>({id}));
-  const ids=(...args)=>Array.from(ctx.neighborIds(...args));
-  assert.deepEqual(ids(list,'a',1,'both'),['d','h']);
-  assert.deepEqual(ids(list,'h',-1,'both'),['e','a']);
-  assert.deepEqual(ids(list,'d',-1,'direction'),['a']);
-  assert.deepEqual(ids(list,'d',1,'direction'),['e']);
-  assert.deepEqual(ids(list.slice(0,2),'d',-1,'both'),['a']);
-  assert.deepEqual(ids(list,'a',1,'off'),[]);
-  assert.deepEqual(ids(list,'missing',1,'both'),[]);
-  assert.deepEqual(ids(list.slice(0,1),'a',1,'both'),[]);
-  assert.deepEqual(ids([],'a',1,'both'),[]);
-});
-
 test('repeated keys advance from the pending choice and do not use another source cursor',()=>{
   const {ctx}=rig();
   vm.runInContext(`filtered=['a','b','c','d'].map(id=>({id}));current='a';
@@ -286,27 +271,40 @@ test('repeated keys advance from the pending choice and do not use another sourc
   assert.equal(ctx.switchChannel(-1),'d');
 });
 
-test('only the latest stable, live, single-view plan can start standbys',async()=>{
+function key(ctx,name,extra={}){
+  const e={key:name,code:name,target:{tagName:'BODY'},preventDefault(){this.defaultPrevented=true;},...extra};
+  ctx.playbackKey(e);return !!e.defaultPrevented;
+}
+test('native video stays hidden through pending, stale, loading and failed sessions',()=>{
+  const {ctx}=rig();
+  vm.runInContext(`activePlayback=true;session={generation:2,epoch:0};
+    lastStatus={session:{generation:1},playback:{phase:'playing'}}`,ctx);
+  assert.equal(ctx.videoReady(),false);
+  for(const phase of ['loading','failed','idle','playing']){
+    vm.runInContext(`lastStatus={session,playback:{phase:'${phase}'}}`,ctx);
+    assert.equal(ctx.videoReady(),phase==='playing');
+  }
+  vm.runInContext('pendingTune=5',ctx);assert.equal(ctx.videoReady(),false);
+});
+test('double Enter toggles once, ignores repeats, editing and slow presses',()=>{
+  const {ctx}=rig();let toggles=0,timeout;
+  ctx.toggleFullscreen=()=>++toggles;
+  ctx.setTimeout=(fn,ms)=>{assert.equal(ms,400);timeout=fn;};
+  assert.equal(key(ctx,'Enter',{target:{tagName:'INPUT'}}),false);
+  key(ctx,'Enter');key(ctx,'Enter',{repeat:true});assert.equal(toggles,0);
+  timeout();key(ctx,'Enter');assert.equal(toggles,0);
+  key(ctx,'Enter');assert.equal(toggles,1);
+  key(ctx,'Enter');key(ctx,'Enter');assert.equal(toggles,2);
+  ctx.document.querySelector=()=>({});assert.equal(key(ctx,'Enter'),false);
+});
+test('consecutive 15-second steps use the new epoch and cannot spill into another channel',async()=>{
   const {ctx,calls}=rig();
-  const timers=new Map();let sequence=0;
-  ctx.setTimeout=cb=>{timers.set(++sequence,cb);return sequence;};
-  ctx.clearTimeout=id=>timers.delete(id);
-  vm.runInContext(`let extraPanes=[];activePlayback=true;watching={source:'qa',channel:channels[0]};
-    filtered=['a','test','b'].map(id=>({id}));`,ctx);
-  const data={session:{generation:0,epoch:0},neighbors:{mode:'both',planned:[]},playback:{phase:'playing'}};
-  ctx.planNeighbors(data);
-  assert.equal(timers.size,1);
-  for(const diff of [{audioOnly:true},{playback:{phase:'playing',paused:true}},{playback:{phase:'playing',buffering:true}},
-    {neighbors:{mode:'off'}},{session:{generation:1,epoch:0}},{neighbors:{mode:'both',planned:['b','a']}}]){
-    ctx.planNeighbors({...data,...diff});assert.equal(timers.size,0);
-  }
-  for(const state of ["activeReplay={}","extraPanes=[{}]","watching.source='other'","pendingTune=2"]){
-    vm.runInContext(`activeReplay=null;extraPanes=[];watching.source='qa';pendingTune=0;${state}`,ctx);
-    ctx.planNeighbors(data);assert.equal(timers.size,0);
-  }
-  vm.runInContext('pendingTune=0',ctx);ctx.planNeighbors(data);
-  vm.runInContext('filtered.pop()',ctx);ctx.planNeighbors(data);
-  assert.equal(timers.size,1);[...timers.values()][0]();
-  assert.equal(calls.length,1);assert.equal(calls[0].command,'sync_neighbors');
-  assert.deepEqual(Array.from(calls[0].ids),['a']);
+  vm.runInContext(`activePlayback=true;lastStatus={session,playback:{phase:'playing'}};
+    call=async (command,args)=>{log(args);return {...args.session,epoch:args.session.epoch+1};}`,ctx);
+  ctx.log=args=>calls.push(args);
+  key(ctx,'ArrowLeft');key(ctx,'ArrowLeft');key(ctx,'ArrowRight');
+  await vm.runInContext('seekWork',ctx);
+  assert.deepEqual(calls.map(c=>[c.value,c.session.epoch]),[[-15,0],[-15,1],[15,2]]);
+  key(ctx,'ArrowLeft');vm.runInContext('tuneSerial++',ctx);
+  await vm.runInContext('seekWork',ctx);assert.equal(calls.length,3);
 });

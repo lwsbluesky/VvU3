@@ -100,15 +100,13 @@ def exercise(page, srv, gate):
         js('i=>{transitions.length=0;window.tuneStarted=performance.now();document.querySelectorAll(".channel-row")[i].click()}', index)
     def ready():
         return js('!pendingTune && !isLoading && activePlayback && lastStatus?.session?.generation===session.generation && lastStatus?.playback?.phase==="playing" && lastStatus.playback.width===320') and hosts()
-    # The first tune also initializes libmpv and GPU output. It can legitimately
-    # take over one second. Check the deadline separately, then exercise a real
-    # fast channel change with the initialized decoder (no animation allowed).
+    # Even a cold decoder must not re-arm the startup animation.
     tune(2)
     host = until('native video did not start', ready, 9)[0]
     cold = js('transitions.slice()')
-    assert len(cold)<=1 and all(t>=1000 for t in cold), cold
+    assert not cold, cold
     assert js('current===channels[2].id')
-    print('PASS first playback, no early loading indicator; shown at ms', cold)
+    print('PASS first playback without repeating the intro')
     tune(0)
     until('warm fast tune', lambda: ready() and js('current===channels[0].id') and hosts()==[host], 8)
     time.sleep(1.1)
@@ -189,13 +187,13 @@ def exercise(page, srv, gate):
     fullscreen(True)
     tune(1)
     try:
-        until('slow tune mascot was not visible in fullscreen', lambda:js(mascot) and not hosts(), 4)
-        first=js('transitions[0]')
-        assert 1000 < first < 2000, first
-        print('PASS slow switch first visible ms', round(first))
-        click('#primary-slot',count=2)
-        until('double click on uncovered waiting area', lambda: not cmd('window_mode')['fullscreen'] and not js('cinema'))
-        assert js(mascot)
+        time.sleep(1.55)
+        assert not js(mascot) and not js('transitions.length')
+        assert js('cinema') and not hosts(), 'previous frame exposed during slow tune'
+        print('PASS slow fullscreen switch keeps the previous frame hidden')
+        click('#primary-slot', count=2)
+        until('double click during slow tune', lambda: not cmd('window_mode')['fullscreen'] and not js('cinema'))
+        assert not js(mascot)
     finally:
         gate.set()
     until('slow tune did not recover', ready, 8)
@@ -210,7 +208,7 @@ def exercise(page, srv, gate):
     until('quick re-tune',ready,8)
     time.sleep(1.1)
     assert js('transitions.length')==0
-    print('PASS rapid slow-to-fast switch cancels previous deadline')
+    print('PASS rapid slow-to-fast switch without animation')
     js("call('multi_add',{id:channels[1].id}).then(refreshMulti)")
     until('secondary native video',lambda:len(hosts())==2 and cmd('multi_status')[0]['playback']['position']>0,6)
     second = next(h for h in hosts() if h!=host)
