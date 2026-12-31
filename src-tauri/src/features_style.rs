@@ -1,0 +1,10 @@
+// Standalone playback example: only style fields used by player.rs.
+pub struct Settings {
+    pub subtitle_size: u32,
+    pub subtitle_margin: u32,
+    pub subtitle_align: String,
+    pub subtitle_position: String,
+    pub subtitle_original_color: String,
+    pub subtitle_color: String,
+    pub subtitle_order: String,
+}

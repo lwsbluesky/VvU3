@@ -1,0 +1,13 @@
+{
+  "name": "vvu3-v2",
+  "version": "2.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build --config src-tauri/tauri.release.conf.json --bundles nsis",
+    "check:ui": "node --check ui/app.js && node --check ui/features.js && node --check ui/reservations.js && node --check ui/studio.js && node --check ui/sources.js && node --check ui/loading.js && node --test scripts/test-loading.cjs scripts/test-replay.cjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.10.0"
+  }
+}

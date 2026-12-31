@@ -1,0 +1,11 @@
+[package]
+name = "vvu3-ai-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vvu3-core = { path = "../core" }
+serde_json.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls", "system-proxy"] }
+libloading = "0.8"
+sha2 = "0.10"

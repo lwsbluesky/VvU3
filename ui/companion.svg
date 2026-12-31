@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 380" role="img" aria-label="小柴犬摇尾巴，VVU3，陪伴每一天！">
+<defs><linearGradient id="coat" x2="0" y2="1"><stop stop-color="#ffbd65"/><stop offset="1" stop-color="#e97930"/></linearGradient><radialGradient id="sun"><stop stop-color="#4ae3bd" stop-opacity=".22"/><stop offset="1" stop-color="#4ae3bd" stop-opacity="0"/></radialGradient></defs>
+<circle cx="320" cy="174" r="180" fill="url(#sun)"/>
+<g id="pup"><ellipse cx="320" cy="249" rx="100" ry="11" fill="#04121c" opacity=".54"/>
+<g class="intro-tail" fill="none" stroke-linecap="round" stroke-width="28"><path d="M364 220Q426 220 412 179Q402 156 387 177" stroke="#ef913a"/><path d="M410 175Q399 161 387 177" stroke="#fff1d8"/></g>
+<path d="M272 234Q256 152 320 151Q384 152 368 234Z" fill="url(#coat)"/><ellipse cx="320" cy="213" rx="31" ry="33" fill="#fff4df"/>
+<path d="M265 181Q320 214 375 181L362 212L310 225Z" fill="#27c6a2"/><circle cx="320" cy="205" r="9" fill="#ffdf76"/>
+<g fill="#fff4df"><ellipse cx="286" cy="239" rx="24" ry="13"/><ellipse cx="354" cy="239" rx="24" ry="13"/></g>
+<g class="intro-face"><path d="M249 124Q234 48 249 46Q265 42 294 81Q320 73 346 81Q377 42 391 46Q406 49 391 124Q421 190 320 197Q219 190 249 124" fill="url(#coat)"/>
+<path d="M255 105L253 63Q266 69 279 89M385 105L387 63Q374 69 361 89" fill="#af563a"/>
+<path d="M244 142Q269 160 292 144Q320 125 348 144Q371 160 396 142Q401 194 320 197Q239 194 244 142" fill="#fff4df"/>
+<g fill="#fff1d6"><ellipse cx="282" cy="111" rx="10" ry="5"/><ellipse cx="358" cy="111" rx="10" ry="5"/></g>
+<g class="intro-eyes" fill="#30201e"><ellipse cx="282" cy="133" rx="8" ry="10"/><ellipse cx="358" cy="133" rx="8" ry="10"/><g fill="white"><circle cx="279" cy="130" r="3"/><circle cx="355" cy="130" r="3"/></g></g>
+<path d="M307 163Q320 202 333 163" fill="#fa807a"/><path d="M301 160Q309 171 320 158Q331 171 339 160" stroke="#39221e" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M309 149Q310 142 320 143Q336 142 330 151Q320 166 309 149" fill="#322322"/></g></g>
+<g class="intro-spark" fill="#82f6d2"><path d="M186 106l5 14 14 5-14 5-5 14-5-14-14-5 14-5zM454 71l4 12 12 4-12 4-4 12-4-12-12-4 12-4z"/></g>
+<g id="slogan" text-anchor="middle" fill="#f2fcff"><text x="320" y="307" font-size="56" font-weight="900" font-family="Segoe UI">VV<tspan fill="#56e9bf">U3</tspan></text><text x="320" y="346" font-size="20" letter-spacing="3">VVU3，陪伴每一天！</text></g><style>
+.intro-tail{transform-origin:365px 220px;animation:wag .36s infinite alternate ease-in-out}
+.intro-face{transform-origin:320px 180px;animation:tilt 2.4s infinite alternate ease-in-out}
+.intro-eyes{transform-origin:320px 133px;animation:blink 3.6s infinite}
+.intro-spark{animation:glow 1.8s infinite alternate ease-in-out}
+@keyframes wag{to{transform:rotate(13deg)}}@keyframes tilt{to{transform:rotate(-3deg)}}
+@keyframes blink{0%,43%,49%,100%{transform:scaleY(1)}46%{transform:scaleY(.12)}}
+@keyframes glow{to{opacity:.45}}
+@media(prefers-reduced-motion:reduce){.intro-tail,.intro-face,.intro-eyes,.intro-spark{animation:none}}
+</style></svg>

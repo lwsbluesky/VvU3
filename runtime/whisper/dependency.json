@@ -1,0 +1,6 @@
+{
+  "component": "whisper.cpp",
+  "tag": "b5907",
+  "source": "https://github.com/ggml-org/whisper.cpp/releases/tag/b5907",
+  "archive_sha256": "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"
+}

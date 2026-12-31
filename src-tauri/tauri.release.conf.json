@@ -1,0 +1,15 @@
+{
+  "bundle": {
+    "resources": {
+      "../README.md": "README.md",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../runtime/libmpv-2.dll": "libmpv-2.dll",
+      "../runtime/whisper/": "whisper/",
+      "../runtime/sherpa/": "sherpa/",
+      "../runtime/test-greeting.wav": "test-greeting.wav",
+      "../runtime/licenses/": "licenses/",
+      "../runtime/dependency.json": "licenses/libmpv-build.json",
+      "../target/release/vvu3-ai-engine.exe": "vvu3-ai-engine.exe"
+    }
+  }
+}
