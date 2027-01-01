@@ -218,6 +218,7 @@ fn handover(
     let sound = m.sound;
     let audio_only = m.audio_only;
     let main = m.player.as_mut().ok_or("内核不可用")?;
+    main.finish_recording();
     main.set_property("mute", "yes")?;
     // Silence the old output before unmuting the new one, without reloading
     // either stream. Restore the original output if handover fails.
@@ -345,10 +346,11 @@ pub fn layout_videos(
 #[tauri::command(async)]
 pub fn audio_only(state: State<'_, Shared>, enabled: bool) -> Result<(), String> {
     let mut m = state.model.lock().map_err(|_| "播放不可用")?;
-    m.player
-        .as_mut()
-        .ok_or("内核不可用")?
-        .set_property("vid", if enabled { "no" } else { "auto" })?;
+    let player = m.player.as_mut().ok_or("内核不可用")?;
+    if enabled {
+        player.finish_recording();
+    }
+    player.set_property("vid", if enabled { "no" } else { "auto" })?;
     m.audio_only = enabled;
     Ok(())
 }

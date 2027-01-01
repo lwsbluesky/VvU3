@@ -123,6 +123,7 @@ struct AppState {
     model: Mutex<Model>,
     ai: Mutex<Option<ai::AiWorker>>,
     runtime: PathBuf,
+    portable: bool,
     features: features::Features,
     captions: captions::Captions,
     sources: sources::Sources,
@@ -233,7 +234,7 @@ fn status(state: State<'_, Shared>) -> Result<serde_json::Value, String> {
         .map_err(|_| "字幕状态不可用")?
         .clone();
     Ok(
-        serde_json::json!({"playback":playback,"videoId":desktop::video_id(m.video),"session":m.key,"initialError":m.initial_error,"aiEnabled":enabled,"captions":caption,"audioOnly":m.audio_only,"autoCaptions":auto_captions,"captionRevision":caption_revision,"profileSubtitles":m.subtitles_allowed(),"guideRevision":state.features.guide_revision.load(std::sync::atomic::Ordering::Acquire),"guideReady":state.features.guide_ready.load(std::sync::atomic::Ordering::Acquire),"portable":std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.join("portable.flag").exists())).unwrap_or(false)}),
+        serde_json::json!({"playback":playback,"videoId":desktop::video_id(m.video),"session":m.key,"initialError":m.initial_error,"aiEnabled":enabled,"captions":caption,"audioOnly":m.audio_only,"autoCaptions":auto_captions,"captionRevision":caption_revision,"profileSubtitles":m.subtitles_allowed(),"guideRevision":state.features.guide_revision.load(std::sync::atomic::Ordering::Acquire),"guideReady":state.features.guide_ready.load(std::sync::atomic::Ordering::Acquire),"portable":state.portable}),
     )
 }
 fn replace_catalog(
@@ -614,6 +615,16 @@ fn control(
     if !m.key.accepts(session) {
         return Err("播放会话已更换".into());
     }
+    if action == "record-start" || action == "record-stop" {
+        let dir = m.dir.join("recordings");
+        let player = m.player.as_mut().ok_or("请先播放频道或视频")?;
+        if action == "record-start" {
+            player.start_recording(&dir)?;
+        } else {
+            player.finish_recording();
+        }
+        return Ok(m.key);
+    }
     m.player
         .as_mut()
         .ok_or("播放内核不可用")?
@@ -631,6 +642,17 @@ fn control(
         m.key.tune();
     }
     Ok(m.key)
+}
+#[tauri::command]
+fn open_recordings(state: State<'_, Shared>) -> Result<(), String> {
+    let dir = state.features.dir.join("recordings");
+    fs::create_dir_all(&dir).map_err(|_| "无法打开录像目录")?;
+    let windows = std::env::var_os("SystemRoot").ok_or("找不到系统目录")?;
+    std::process::Command::new(PathBuf::from(windows).join("explorer.exe"))
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "无法打开录像目录".into())
 }
 #[tauri::command]
 fn viewport(
@@ -866,6 +888,7 @@ fn main() {
                 }),
                 ai: Mutex::new(None),
                 runtime: ai_runtime,
+                portable: exe_dir.join("portable.flag").exists(),
                 features,
                 captions: captions::Captions::default(),
                 sources,
@@ -891,6 +914,19 @@ fn main() {
             }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            // Background services also own the shared player. Its Drop may
+            // never run on a normal application exit, so flush before closing.
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                if let Some(state) = window.try_state::<Shared>() {
+                    if let Ok(mut model) = state.model.lock() {
+                        if let Some(player) = model.player.as_mut() {
+                            player.finish_recording();
+                        }
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             startup::finish_startup,
             get_catalog,
@@ -903,6 +939,7 @@ fn main() {
             tune,
             open_media,
             control,
+            open_recordings,
             viewport,
             fullscreen,
             floating::set_floating,

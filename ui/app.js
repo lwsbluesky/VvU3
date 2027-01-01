@@ -164,9 +164,10 @@ async function action(action,value=0) {
   }
   if(serial!==tuneSerial||key.generation<session.generation)return;
   session=key;
+  if(action==='pause')schedulePoll(0);
   if(action==='stop'){
     ++tuneSerial;pendingTune=0;loadingOverlay.cancel();subtitleWanted=false;activePlayback=false;
-    watching=null;setReplay(null);updateProgrammeProgress();$('empty-player').hidden=false;refreshViewport();
+    watching=null;setReplay(null);updateProgrammeProgress();$('empty-player').hidden=false;refreshViewport();schedulePoll(0);
   }
 }
 let switchCursor=null;
@@ -203,10 +204,52 @@ function updateProgrammeProgress(playback,now=Date.now()/1000){
   bar.title=bar.hidden?'':`${title} · ${Math.round(bar.value*100)}%`;
 }
 function time(value) {const s=Math.floor(Math.max(0,value||0));return `${Math.floor(s/60).toString().padStart(2,'0')}:${(s%60).toString().padStart(2,'0')}`;}
+let recordingBusy=false,recordingNotice='',noticeTimerId;
+const recordButtons=[$('record-video'),$('view-record')];
+function recordingFeedback(text){
+  const folder=$('recordings');
+  clearTimeout(noticeTimerId);
+  folder.title=text+' · 点击打开录像目录';
+  folder.dataset.notice='true';
+  setText('recordings',text+' · 打开目录');
+  noticeTimerId=setTimeout(()=>{
+    delete folder.dataset.notice;
+    setText('recordings','录像目录');
+  },8000);
+}
+function updateRecording(p){
+  const on=!!p?.recording;
+  const ready=videoReady()&&!p?.paused&&!lastStatus?.audioOnly;
+  for(const button of recordButtons){
+    button.disabled=recordingBusy||pendingTune!==0||(!on&&!ready);
+    button.setAttribute('aria-pressed',String(on));
+    button.setAttribute('aria-label',on?'停止录制':'开始录制');
+    button.title=on?'停止录制并保存 (R)':'录制节目画面与原声 (R)，时移时录最新直播，录制时暂停语音识别';
+    const text=on?time(p.recording_seconds):'录制';
+    if(button.textContent!==text)button.textContent=text;
+  }
+  if(p?.recording_message&&p.recording_message!==recordingNotice)recordingFeedback(p.recording_message);
+  recordingNotice=p?.recording_message||'';
+}
+async function toggleRecording(){
+  if(recordingBusy||pendingTune||!videoReady())return;
+  const on=!!lastStatus?.playback?.recording;
+  recordingBusy=true;updateRecording(lastStatus.playback);
+  try{
+    await action(on?'record-stop':'record-start');
+    await poll(true);
+  }catch(e){recordingFeedback(errorText(e));}
+  finally{
+    recordingBusy=false;updateRecording(lastStatus?.playback);
+    if(typeof revealViewControls==='function')revealViewControls();
+  }
+}
+for(const button of recordButtons)button.onclick=toggleRecording;
+$('recordings').onclick=()=>attempt(()=>call('open_recordings'));
 function diagnosticRow(label,value){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=String(value??'—');$('diagnostics').append(dt,dd);}
 function renderDiagnostics(data) {
   const p=data.playback||{};$('diagnostics').replaceChildren();
-  [['应用版本','2.0.4 · 开发预览'],['播放状态',p.phase||'内核不可用'],['会话代次',`${data.session.generation} / epoch ${data.session.epoch}`],['取流方式',p.transport||'—'],['视频编码',p.codec||'—'],['分辨率',p.width?`${p.width} × ${p.height}`:'—'],['实际硬解',p.hwdec||'尚无信息'],['解码丢帧',p.dropped??'—'],['媒体位置',time(p.position)],['数据模式',data.portable?'便携（当前 Windows 用户保护）':'系统用户目录 · VvU3-V2'],['AI 进程',data.aiEnabled?'已启动':'未启动'],['错误',data.initialError||p.error||'无']].forEach(([a,b])=>diagnosticRow(a,b));
+  [['应用版本','2.0.5 · 开发预览'],['播放状态',p.phase||'内核不可用'],['会话代次',`${data.session.generation} / epoch ${data.session.epoch}`],['取流方式',p.transport||'—'],['视频编码',p.codec||'—'],['分辨率',p.width?`${p.width} × ${p.height}`:'—'],['实际硬解',p.hwdec||'尚无信息'],['解码丢帧',p.dropped??'—'],['媒体位置',time(p.position)],['数据模式',data.portable?'便携（当前 Windows 用户保护）':'系统用户目录 · VvU3-V2'],['AI 进程',data.aiEnabled?'已启动':'未启动'],['错误',data.initialError||p.error||'无']].forEach(([a,b])=>diagnosticRow(a,b));
 }
 function poll(fresh=false) {
   if(!invoke)return Promise.resolve();
@@ -252,6 +295,7 @@ async function readStatus() {
         }
       }
     }
+    updateRecording(p);
     updateProgrammeProgress(p);
     if(data.initialError)message(data.initialError);
     if($('diagnostics-dialog').open)renderDiagnostics(data);
@@ -336,10 +380,10 @@ function playbackKey(e){
   }
   cancelEnter();
   if(e.target.type==='range'&&e.key.startsWith('Arrow'))return;
-  if(e.repeat&&['KeyM','KeyF','F11'].includes(e.code))return;
+  if(e.repeat&&['KeyM','KeyF','KeyR','F11'].includes(e.code))return;
   if(e.key===' '&&e.target.tagName==='BUTTON')return;
-  const actions={' ':()=>action('pause'),m:()=>action('mute'),M:()=>action('mute'),f:()=>toggleFullscreen(),F:()=>toggleFullscreen(),F11:()=>toggleFullscreen(),ArrowUp:()=>switchChannel(-1),ArrowDown:()=>switchChannel(1),ArrowLeft:()=>stepPlayback(-15),ArrowRight:()=>stepPlayback(15)};
-  const key=({KeyF:'f',KeyM:'m'})[e.code]||e.key;
+  const actions={r:toggleRecording,R:toggleRecording,' ':()=>action('pause'),m:()=>action('mute'),M:()=>action('mute'),f:()=>toggleFullscreen(),F:()=>toggleFullscreen(),F11:()=>toggleFullscreen(),ArrowUp:()=>switchChannel(-1),ArrowDown:()=>switchChannel(1),ArrowLeft:()=>stepPlayback(-15),ArrowRight:()=>stepPlayback(15)};
+  const key=({KeyF:'f',KeyM:'m',KeyR:'r'})[e.code]||e.key;
   if(actions[key]){e.preventDefault();return attempt(actions[key]);}
 }
 document.addEventListener('keydown',playbackKey);
@@ -375,7 +419,9 @@ function schedulePoll(delay){
     pollTimer=null;await poll();
     if(pollTimer)return;
     const connecting=activePlayback&&!pendingTune&&(!lastStatus||lastStatus.session?.generation!==session.generation||lastStatus.playback?.phase==='loading');
-    schedulePoll(connecting?(performance.now()<fastPollUntil?16:60):activePlayback||$('diagnostics-dialog').open?750:2500);
+    const playing=activePlayback&&!lastStatus?.playback?.ended;
+    const detailed=$('diagnostics-dialog').open||lastStatus?.captions?.enabled||lastStatus?.playback?.recording;
+    schedulePoll(connecting?(performance.now()<fastPollUntil?16:60):detailed?750:playing?1000:2500);
   },delay);
 }
 schedulePoll(750);

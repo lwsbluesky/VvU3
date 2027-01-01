@@ -6,6 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 use vvu3_core::Route;
+#[path = "recording.rs"]
+mod recording;
+use recording::Recorder;
 type Handle = *mut c_void;
 type Create = unsafe extern "C" fn() -> Handle;
 type Initialize = unsafe extern "C" fn(Handle) -> c_int;
@@ -136,7 +139,12 @@ fn live_budget_mib() -> u64 {
 
 // mpv takes seconds here and converts to AV_TIME_BASE internally. Only
 // shorten the first attempt, never the original URL after a variant failed.
-const LIVE_PROBE: &str = "demuxer-lavf-analyzeduration=0.25";
+// Ask the decoder to avoid frame-thread delay on the first live attempt.
+// Keep normal A/V sync and hardware selection.
+const LIVE_PROBE: &str = "demuxer-lavf-analyzeduration=0.10,vd-lavc-o=flags=+low_delay";
+// Keep the ASR look-ahead (5.2 s) and a margin. A fast server should not
+// deliver half an hour of a programme in the first few seconds of viewing.
+const READ_AHEAD: u32 = 8;
 
 pub enum HlsKind {
     Variant,
@@ -233,6 +241,7 @@ pub struct Player {
     command_async: AsyncCommand,
     abort: Abort,
     dump: Option<Dump>,
+    recorder: Recorder,
     text_track: Option<TextTrack>,
     subtitle_canvas: Option<u32>,
     get: Get,
@@ -270,6 +279,9 @@ pub struct Playback {
     pub dropped: f64,
     pub buffering: bool,
     pub ended: bool,
+    pub recording: bool,
+    pub recording_seconds: u64,
+    pub recording_message: Option<String>,
 }
 // Use the same proxy rules as the playlist downloader. Do not expose proxy
 // credentials to libmpv or send local files / LAN TV traffic to an HTTP proxy.
@@ -492,6 +504,7 @@ impl Player {
                 ("subs-with-matching-audio", "yes".into()),
                 ("sub-visibility", "no".into()),
                 ("cache", "yes".into()),
+                ("cache-secs", READ_AHEAD.to_string()),
                 ("network-timeout", "12".into()),
                 ("tls-verify", "yes".into()),
                 ("demuxer-termination-timeout", "0".into()),
@@ -517,6 +530,7 @@ impl Player {
                 command_async,
                 abort,
                 dump: None,
+                recorder: Recorder::default(),
                 text_track: None,
                 subtitle_canvas: None,
                 get,
@@ -595,6 +609,7 @@ impl Player {
         mode: OpenMode,
     ) -> Result<(), String> {
         self.startup_fallback = None;
+        self.finish_recording();
         vvu3_core::validate_headers(&route.headers)?;
         let headers = route
             .headers
@@ -652,12 +667,12 @@ impl Player {
         self.set("http-header-fields", &headers)?;
         self.set("pause", "no")?;
         // libmpv snapshots these limits when opening the demuxer. They bound
-        // retained packets, not startup time. Keep fetching this single feed
-        // when the viewer is paused or behind live; no initial cache wait.
+        // retained packets. Unused forward capacity remains available for history.
+        // Expand forward read-ahead only when the user actually pauses or rewinds.
         self.network_failure = None;
         self.listen_for_errors(http.is_some());
         let live = mode != OpenMode::Regular && vvu3_core::valid_url(&route.url);
-        let cache = format!("cache-pause-initial=no,cache-secs={},demuxer-hysteresis-secs=0,demuxer-max-bytes={}MiB,demuxer-max-back-bytes=16MiB,demuxer-seekable-cache=yes,demuxer-donate-buffer=yes", HISTORY_SECONDS + 15., live_budget_mib());
+        let cache = format!("cache-pause-initial=no,cache-secs={READ_AHEAD},demuxer-hysteresis-secs=0,demuxer-max-bytes={}MiB,demuxer-max-back-bytes=16MiB,demuxer-seekable-cache=yes,demuxer-donate-buffer=yes", live_budget_mib());
         if let Some(hls) = hls {
             // Per-file options: a channel switch must restore native probing for
             // local files, replays, and unrecognized or complex playlists.
@@ -818,12 +833,12 @@ impl Player {
         self.property("demuxer-cache-time").parse().ok()
     }
     pub fn excerpt_pending(&self) -> bool {
-        self.dump.is_some()
+        self.dump.is_some() || self.recording()
     }
     // mpv copies the command arguments. Completion is consumed by whichever
     // reader drains the player's event queue, not by holding the model mutex.
     pub fn begin_excerpt(&mut self, start: f64, clip: Excerpt) -> Result<(), String> {
-        if self.dump.is_some() {
+        if self.excerpt_pending() {
             return Err("正在等待上一段缓存释放".into());
         }
         if !start.is_finite() || !clip.end.is_finite() || !(0.0..=8.0).contains(&(clip.end - start))
@@ -833,27 +848,31 @@ impl Player {
         if self.property("audio-codec").is_empty() {
             return Err("正在等待音轨".into());
         }
-        let args = [
-            "dump-cache",
-            &start.max(0.0).to_string(),
-            &clip.end.to_string(),
-            &clip.path.to_string_lossy(),
-        ]
-        .map(CString::new)
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "音频路径无效")?;
-        let mut pointers: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
-        pointers.push(std::ptr::null());
-        if unsafe { (self.command_async)(self.context, clip.token, pointers.as_ptr()) } < 0 {
-            return Err("无法请求播放缓存".into());
-        }
+        self.dump_async(clip.token, start, &clip.end.to_string(), &clip.path)?;
         self.dump = Some(Dump {
             clip,
             started: Instant::now(),
             result: None,
             cancelled: false,
         });
+        Ok(())
+    }
+    fn dump_async(&self, token: u64, start: f64, end: &str, path: &Path) -> Result<(), String> {
+        let args = [
+            "dump-cache",
+            &start.max(0.0).to_string(),
+            end,
+            &path.to_string_lossy(),
+        ]
+        .map(CString::new)
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "保存路径无效")?;
+        let mut pointers: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
+        pointers.push(std::ptr::null());
+        if unsafe { (self.command_async)(self.context, token, pointers.as_ptr()) } < 0 {
+            return Err("无法请求播放缓存".into());
+        }
         Ok(())
     }
     pub fn take_excerpt(&mut self, token: u64) -> Result<Option<Excerpt>, String> {
@@ -903,6 +922,11 @@ impl Player {
     pub fn started(&self) -> bool {
         self.entry == Entry::Current && self.phase == "playing"
     }
+    fn enable_timeshift(&mut self) -> Result<(), String> {
+        // This property is file-local (set in loadfile). Keep fetching the
+        // single live feed even after a pause is resumed behind the edge.
+        self.set("cache-secs", &(HISTORY_SECONDS + 15.).to_string())
+    }
     fn seek_by(&mut self, delta: f64) -> Result<(), String> {
         self.drain_events();
         if !self.started() {
@@ -933,18 +957,41 @@ impl Player {
                 .unwrap_or(f64::INFINITY);
             (position + delta).max(0.0).min(duration)
         };
+        self.finish_recording();
+        if self.live && delta < 0.0 {
+            self.enable_timeshift()?;
+        }
         self.command(&["seek", &target.to_string(), "absolute+exact"])?;
         self.last_seek = Some((Instant::now(), target));
         Ok(())
     }
     pub fn control(&mut self, action: &str, value: f64) -> Result<(), String> {
         match action {
-            "pause" => self.command(&["cycle", "pause"]),
+            "pause" => {
+                self.finish_recording();
+                let mut wake = false;
+                if self.live && self.property("pause") != "yes" {
+                    // If prefetch already went to sleep, changing cache-secs
+                    // alone cannot wake it while the clock is paused. Only
+                    // nudge a full, seekable cache, never a network seek.
+                    wake = self.property("demuxer-cache-idle") == "yes"
+                        && self
+                            .cache_time()
+                            .is_some_and(|t| t - self.position() >= f64::from(READ_AHEAD));
+                    self.enable_timeshift()?;
+                }
+                self.command(&["cycle", "pause"])?;
+                if wake {
+                    let _ = self.command(&["seek", "0", "relative+exact"]);
+                }
+                Ok(())
+            }
             "mute" => self.command(&["cycle", "mute"]),
             "volume" => self.set("volume", &value.clamp(0.0, 100.0).to_string()),
             "seek" => self.seek_by(value),
             "stop" => {
                 self.startup_fallback = None;
+                self.finish_recording();
                 self.cancel_excerpt();
                 self.command(&["stop"])?;
                 self.entry = Entry::Stopped;
@@ -1053,6 +1100,14 @@ impl Player {
                     break;
                 }
                 match (*event).id {
+                    2 if self.recording() && !(*event).data.is_null() => {
+                        let msg = &*(*event).data.cast::<LogMessage>();
+                        if !msg.prefix.is_null()
+                            && CStr::from_ptr(msg.prefix).to_bytes() == b"recorder"
+                        {
+                            self.recorder.failed = true;
+                        }
+                    }
                     2 if self.entry == Entry::Current
                         && self.phase == "loading"
                         && !(*event).data.is_null() =>
@@ -1073,6 +1128,9 @@ impl Player {
                     }
                     5 => {
                         // MPV_EVENT_COMMAND_REPLY
+                        if self.recorder.reply((*event).userdata, (*event).error) {
+                            continue;
+                        }
                         if let Some(dump) = self
                             .dump
                             .as_mut()
@@ -1102,7 +1160,9 @@ impl Player {
                     21 if self.entry == Entry::Current => {
                         finished = None;
                         self.startup_fallback = None;
-                        self.listen_for_errors(false);
+                        if !self.recording() {
+                            self.listen_for_errors(false);
+                        }
                         self.network_failure = None;
                         self.phase = "playing".into();
                     }
@@ -1114,6 +1174,7 @@ impl Player {
             }
         }
         if let Some(end) = finished {
+            self.finish_recording();
             self.listen_for_errors(false);
             self.ended = end.reason == 0;
             if matches!(self.startup_fallback, Some(PendingStart::Http(_)))
@@ -1127,6 +1188,9 @@ impl Player {
             } else {
                 self.phase = "idle".into();
             }
+        }
+        if self.recorder.finished() {
+            self.finish_recording();
         }
         self.recover_startup(Instant::now());
     }
@@ -1148,6 +1212,21 @@ impl Player {
     pub fn status(&mut self) -> Playback {
         self.drain_events();
         let number = |k| self.property(k).parse::<f64>().unwrap_or(0.0);
+        // Preroll polls run at frame cadence. Avoid synchronous queries for
+        // fields that cannot be displayed until playback has started.
+        if !self.started() {
+            return Playback {
+                phase: self.phase.clone(),
+                error: self.error.clone(),
+                paused: self.phase == "loading" && self.property("pause") == "yes",
+                volume: number("volume"),
+                muted: self.property("mute") == "yes",
+                transport: self.transport,
+                ended: self.ended,
+                recording_message: self.recorder.message.clone(),
+                ..Default::default()
+            };
+        }
         Playback {
             phase: self.phase.clone(),
             error: self.error.clone(),
@@ -1163,6 +1242,9 @@ impl Player {
             height: number("height"),
             dropped: number("decoder-frame-drop-count"),
             buffering: self.property("paused-for-cache") == "yes",
+            recording: self.recording(),
+            recording_seconds: self.recorder.elapsed(),
+            recording_message: self.recorder.message.clone(),
             // Status also has non-UI readers (captions, diagnostics). Keep EOF
             // visible until stop or the next file instead of consuming it here.
             ended: self.ended,
@@ -1171,6 +1253,7 @@ impl Player {
 }
 impl Drop for Player {
     fn drop(&mut self) {
+        self.finish_recording();
         unsafe { (self.destroy)(self.context) }
     }
 }
@@ -1319,6 +1402,7 @@ mod network_tests {
             ..Default::default()
         };
         let default_probe = player.property("demuxer-lavf-analyzeduration");
+        let default_decoder = player.property("vd-lavc-o");
         assert!(!default_probe.is_empty());
         player.load_resolved(&live, Some(missing())).unwrap();
         let start = Instant::now();
@@ -1339,6 +1423,7 @@ mod network_tests {
             player.property("demuxer-lavf-analyzeduration"),
             default_probe
         );
+        assert_eq!(player.property("vd-lavc-o"), default_decoder);
         assert_eq!(player.property("demuxer-lavf-probe-info"), "auto");
         player.control("stop", 0.0).unwrap();
         player.load_resolved(&original, Some(missing())).unwrap();

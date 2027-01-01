@@ -319,3 +319,24 @@ test('consecutive 15-second steps use the new epoch and cannot spill into anothe
   key(ctx,'ArrowLeft');vm.runInContext('tuneSerial++',ctx);
   await vm.runInContext('seekWork',ctx);assert.equal(calls.length,3);
 });
+
+test('video capture uses the active session and ignores repeats, edits and pending tunes',async()=>{
+  const {ctx,calls,get}=rig();
+  vm.runInContext(`activePlayback=true;lastStatus={session,playback:{phase:'playing'}};`,ctx);
+  const press=(extra={})=>key(ctx,'r',{code:'KeyR',...extra});
+  press({repeat:true});press({target:{tagName:'INPUT'}});
+  vm.runInContext('pendingTune=2',ctx);press();
+  assert.equal(calls.length,0);
+  vm.runInContext('pendingTune=0',ctx);
+  press();press();
+  await new Promise(resolve=>setImmediate(resolve));
+  const cmds=()=>calls.filter(c=>c.command==='control').map(c=>c.action);
+  assert.deepEqual(cmds(),['record-start']);
+  vm.runInContext('lastStatus.playback.recording=true;lastStatus.playback.recording_seconds=62;updateRecording(lastStatus.playback)',ctx);
+  assert.equal(get('record-video').textContent,'01:02');
+  assert.equal(get('view-record').textContent,'01:02');
+  await get('view-record').onclick();
+  assert.deepEqual(cmds(),['record-start','record-stop']);
+  await get('recordings').onclick();
+  assert.equal(calls.at(-1).command,'open_recordings');
+});

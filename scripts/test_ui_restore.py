@@ -100,7 +100,7 @@ with sync_playwright() as p:
   }''')
   assert page.evaluate('''()=>{
     const main=document.querySelector('main').getBoundingClientRect();
-    return ['multi-exit','programme-progress','message'].every(id=>{
+    return ['multi-exit','programme-progress','message','record-video','recordings'].every(id=>{
       const el=$(id),r=el.getBoundingClientRect();
       return r.width>0 && r.height>0 && r.bottom<=main.bottom && r.right<=main.right
         && el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));

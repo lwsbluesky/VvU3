@@ -310,7 +310,7 @@ $('view-favorite').onclick=()=>{
 $('view-channels').onclick=()=>setChannelsOpen(!channelsOpen);
 $('close-channels').onclick=()=>setChannelsOpen(false);
 
-let cinema=false, floating=false, borderless=false, controlsTimer=0, pointerPosition, pointerBusy=false;
+let cinema=false, floating=false, borderless=false, controlsTimer=0, pointerPosition, pointerBusy=false, pointerTimer;
 let windowWork=Promise.resolve(), pendingWindowChanges=0;
 // The WebView and the native video host cover different parts of the screen.
 // Use one inactivity deadline, independent of the toolbar's hover timeout.
@@ -364,6 +364,8 @@ async function updateWindow(change){
   $('picture-only').textContent=borderless?'恢复边框':'无边框';
   if(viewing!==cinema||small!==floating){
     cinema=viewing;floating=small;
+    clearInterval(pointerTimer);
+    if(viewing)pointerTimer=setInterval(checkViewPointer,100);
     if(channelsOpen)setChannelsOpen(false);
     pointerPosition=undefined;
     resetCursorTimer();
@@ -444,7 +446,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){e.preventDefault();$('exit-cinema').click();}
   if(e.key==='Tab')revealViewControls();
 });
-setInterval(async()=>{
+async function checkViewPointer(){
   if(!cinema||!invoke||pointerBusy)return;
   pointerBusy=true;
   try{
@@ -455,7 +457,7 @@ setInterval(async()=>{
     pointerPosition=point;
   }catch{pointerPosition=null;}
   finally{pointerBusy=false;}
-},100);
+}
 $('reconnect').onclick=()=>attempt(()=>retune(Number($('route').value||0),activeReplay));
 const clockFormat=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
 function updateClock(){setText('clock',clockFormat.format(new Date()));setTimeout(updateClock,60000-Date.now()%60000);}

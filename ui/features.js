@@ -50,6 +50,9 @@ function updateCaptions(data){
   setText('caption-source',source);$('caption-source').hidden=!enabled||!source;
   const summary=$('caption-summary');
   setText('caption-summary',captionFailure|| (v.translation_error?'翻译失败：'+v.translation_error:v.status==='实时字幕已更新'||v.status==='已显示原文，正在翻译…'?(v.translation||v.original||'等待语音…'):(v.status||'原生字幕优先 · 无字幕时识别语音')));
+  if(enabled&&data.playback?.recording&&['offline','online'].includes(v.source)){
+    setText('caption-summary','录制期间暂停语音识别，停止录制后自动恢复');
+  }
   summary.title=[source,v.status].filter(Boolean).join(' · ');
   setText('caption-detail',[source,v.original,v.translation,v.status,v.translation_error].filter(Boolean).join('\n'));
 }
