@@ -16,6 +16,14 @@ type Abort = unsafe extern "C" fn(Handle, u64);
 type Get = unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char;
 type Free = unsafe extern "C" fn(*mut c_void);
 type Destroy = unsafe extern "C" fn(Handle);
+type RequestLogs = unsafe extern "C" fn(Handle, *const c_char) -> c_int;
+#[repr(C)]
+struct LogMessage {
+    prefix: *const c_char,
+    level: *const c_char,
+    text: *const c_char,
+    log_level: c_int,
+}
 type Wait = unsafe extern "C" fn(Handle, f64) -> *const Event;
 #[repr(C)]
 struct Event {
@@ -25,9 +33,34 @@ struct Event {
     data: *mut c_void,
 }
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct EndFile {
     reason: c_int,
     error: c_int,
+}
+const MPV_END_FILE_REASON_ERROR: c_int = 4;
+const MPV_ERROR_LOADING_FAILED: c_int = -13;
+
+impl EndFile {
+    fn retry_http(&self, failure: Option<NetworkFailure>) -> bool {
+        self.reason == MPV_END_FILE_REASON_ERROR
+            && self.error == MPV_ERROR_LOADING_FAILED
+            && !matches!(failure, Some(NetworkFailure::Http(_)))
+    }
+
+    fn message(&self, failure: Option<NetworkFailure>) -> String {
+        if self.error == MPV_ERROR_LOADING_FAILED {
+            let reason = failure
+                .map(NetworkFailure::description)
+                .unwrap_or_else(|| "请检查来源、网络或代理".into());
+            format!("媒体打开失败（libmpv {}），{reason}", self.error)
+        } else {
+            format!(
+                "媒体打开或解码失败（libmpv {}），请检查来源、网络或格式",
+                self.error
+            )
+        }
+    }
 }
 // libmpv can still have events from the last load in the client queue after
 // stop. Only accept playback/EOF for the replacement after its START_FILE.
@@ -119,7 +152,14 @@ pub struct RedirectedHls {
 // Only a short, rolling fMP4 window can be reopened on a silent preroll stall.
 // A successful restart, stop or a new load drops the entire pending operation.
 const PREROLL_LIMIT: Duration = Duration::from_secs(22);
+#[derive(Clone, Copy, PartialEq)]
+enum OpenMode {
+    Regular,
+    Live,
+    LiveRetry,
+}
 enum PendingStart {
+    Http(Route),
     Hls {
         original: Route,
         refresh: Option<(Instant, String)>,
@@ -198,6 +238,9 @@ pub struct Player {
     free: Free,
     destroy: Destroy,
     wait: Wait,
+    request_logs: RequestLogs,
+    network_failure: Option<NetworkFailure>,
+    transport: &'static str,
     phase: String,
     error: Option<String>,
     ended: bool,
@@ -218,6 +261,7 @@ pub struct Playback {
     pub paused: bool,
     pub volume: f64,
     pub muted: bool,
+    pub transport: &'static str,
     pub hwdec: String,
     pub codec: String,
     pub width: f64,
@@ -236,8 +280,22 @@ pub(crate) fn media_proxy(
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    let host = url.host_str()?.trim_matches(['[', ']']);
-    let local = match host.parse::<std::net::IpAddr>() {
+    if local_host(&url) {
+        return None;
+    }
+    // Match by origin only, not the path or signed query string.
+    let dest = url.origin().ascii_serialization().parse().ok()?;
+    let hit = matcher.intercept(&dest)?;
+    let proxy = hit.uri();
+    if proxy.scheme_str() != Some("http") || hit.basic_auth().is_some() {
+        return None;
+    }
+    Some(format!("http://{}", proxy.authority()?))
+}
+
+fn local_host(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    match host.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => {
             ip.is_loopback()
                 || ip.is_private()
@@ -253,18 +311,76 @@ pub(crate) fn media_proxy(
                 || ip.is_unspecified()
         }
         Err(_) => !host.contains('.') || host.ends_with(".local") || host.ends_with(".localhost"),
-    };
-    if local {
-        return None;
     }
-    // Match by origin only, not the path or signed query string.
-    let dest = url.origin().ascii_serialization().parse().ok()?;
-    let hit = matcher.intercept(&dest)?;
-    let proxy = hit.uri();
-    if proxy.scheme_str() != Some("http") || hit.basic_auth().is_some() {
-        return None;
+}
+
+// An empty mpv http-proxy still lets curl consult the inherited environment.
+// FFmpeg can explicitly opt out, without changing process-wide proxy settings.
+fn inherited_proxy() -> bool {
+    ["http_proxy", "https_proxy", "all_proxy"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+}
+
+// Keep only fixed categories or a three-digit status. Never retain/forward a
+// libmpv log line: even an ordinary open error can echo the entire signed URL.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NetworkFailure {
+    Http(u16),
+    Dns,
+    Tls,
+    Timeout,
+    Connection,
+}
+impl NetworkFailure {
+    fn classify(prefix: &[u8], line: &str) -> Option<Self> {
+        if !matches!(prefix, b"curl" | b"ffmpeg") {
+            return None;
+        }
+        let text = line.to_ascii_lowercase();
+        if let Some((_, tail)) = text.split_once("http error ") {
+            let status = tail.split_whitespace().next()?.parse::<u16>().ok()?;
+            return (400..600).contains(&status).then_some(Self::Http(status));
+        }
+        if text.contains("resolve host")
+            || text.contains("resolve proxy")
+            || text.contains("getaddrinfo")
+        {
+            Some(Self::Dns)
+        } else if text.contains("certificate")
+            || text.contains("tls")
+            || text.contains("ssl")
+            || text.contains("schannel")
+        {
+            Some(Self::Tls)
+        } else if text.contains("timed out") || text.contains("timeout") {
+            Some(Self::Timeout)
+        } else if text.contains("connect")
+            || text.contains("server returned nothing")
+            || text.contains("empty reply")
+        {
+            Some(Self::Connection)
+        } else {
+            None
+        }
     }
-    Some(format!("http://{}", proxy.authority()?))
+    fn description(self) -> String {
+        match self {
+            Self::Http(code) => {
+                let hint = match code {
+                    401 | 403 => "，请检查频道授权或刷新订阅",
+                    404 | 410 => "，请检查频道地址或刷新订阅",
+                    407 => "，代理要求身份验证",
+                    _ => "",
+                };
+                format!("服务器返回 HTTP {code}{hint}")
+            }
+            Self::Dns => "域名解析失败，请检查 DNS 或代理".into(),
+            Self::Tls => "安全连接失败，请检查系统时间和证书".into(),
+            Self::Timeout => "连接超时，请检查网络或代理".into(),
+            Self::Connection => "连接失败或被中断，请检查网络或代理".into(),
+        }
+    }
 }
 
 impl Player {
@@ -338,6 +454,9 @@ impl Player {
             let destroy: Destroy = *library
                 .get(b"mpv_terminate_destroy\0")
                 .map_err(|_| "libmpv 接口缺失")?;
+            let request_logs: RequestLogs = *library
+                .get(b"mpv_request_log_messages\0")
+                .map_err(|_| "libmpv 接口缺失")?;
             let wait: Wait = *library
                 .get(b"mpv_wait_event\0")
                 .map_err(|_| "libmpv 接口缺失")?;
@@ -372,6 +491,7 @@ impl Player {
                 ("sub-visibility", "no".into()),
                 ("cache", "yes".into()),
                 ("network-timeout", "12".into()),
+                ("tls-verify", "yes".into()),
                 ("demuxer-termination-timeout", "0".into()),
                 ("demuxer-max-bytes", "64MiB".into()),
                 ("demuxer-max-back-bytes", "16MiB".into()),
@@ -401,6 +521,9 @@ impl Player {
                 free,
                 destroy,
                 wait,
+                request_logs,
+                network_failure: None,
+                transport: "",
                 phase: "idle".into(),
                 error: None,
                 ended: false,
@@ -436,7 +559,7 @@ impl Player {
         }
     }
     pub fn load(&mut self, route: &Route) -> Result<(), String> {
-        self.open(route, None, false)
+        self.open(route, None, OpenMode::Regular)
     }
     pub fn load_archive(&mut self, routes: &[Route]) -> Result<(), String> {
         let mut last_error = "没有可用回看线路".to_owned();
@@ -461,13 +584,13 @@ impl Player {
         route: &Route,
         hls: Option<RedirectedHls>,
     ) -> Result<(), String> {
-        self.open(route, hls, true)
+        self.open(route, hls, OpenMode::Live)
     }
     fn open(
         &mut self,
         route: &Route,
         hls: Option<RedirectedHls>,
-        live: bool,
+        mode: OpenMode,
     ) -> Result<(), String> {
         self.startup_fallback = None;
         vvu3_core::validate_headers(&route.headers)?;
@@ -477,14 +600,38 @@ impl Player {
             .map(|(k, v)| format!("{}: {}", k, v.replace('\\', "\\\\").replace(',', "\\,")))
             .collect::<Vec<_>>()
             .join(",");
+        let address = hls.as_ref().map_or(route.url.as_str(), |h| &h.url);
+        let http = reqwest::Url::parse(address)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"));
+        let local = http.as_ref().is_some_and(local_host);
+        let direct = local && inherited_proxy();
+        let compat = mode == OpenMode::LiveRetry || direct;
         let proxy = media_proxy(
-            hls.as_ref().map_or(route.url.as_str(), |h| &h.url),
+            address,
             &hyper_util::client::proxy::matcher::Matcher::from_system(),
         );
         // libmpv opens the root URL; libavformat opens HLS variants and segments.
         // Reset both when changing channels, including a switch to a local file.
+        self.set("curl-enabled", if compat { "no" } else { "yes" })?;
         self.set("http-proxy", proxy.as_deref().unwrap_or_default())?;
-        let mut lavf = proxy.map(|p| format!("http_proxy={p}")).unwrap_or_default();
+        let mut lavf = if local {
+            "http_proxy=".to_owned()
+        } else {
+            proxy
+                .as_ref()
+                .map(|p| format!("http_proxy={p}"))
+                .unwrap_or_default()
+        };
+        self.set("stream-lavf-o", &lavf)?;
+        self.transport = match (http.is_some(), direct, compat, proxy.is_some()) {
+            (false, ..) => "",
+            (_, true, ..) => "局域网直连 · FFmpeg",
+            (_, _, true, true) => "兼容 · FFmpeg · 代理",
+            (_, _, true, false) => "兼容 · FFmpeg",
+            (_, _, false, true) => "默认 · cURL · 代理",
+            _ => "默认 · cURL",
+        };
         if let Some(hls) = &hls {
             // Reuse connections for the init map and ranges in a short window.
             // If preroll stalls, the single refresh uses fresh connections instead.
@@ -503,7 +650,9 @@ impl Player {
         // libmpv snapshots these limits when opening the demuxer. They bound
         // retained packets, not startup time. Keep fetching this single feed
         // when the viewer is paused or behind live; no initial cache wait.
-        let live = live && vvu3_core::valid_url(&route.url);
+        self.network_failure = None;
+        self.listen_for_errors(http.is_some());
+        let live = mode != OpenMode::Regular && vvu3_core::valid_url(&route.url);
         let cache = format!("cache-pause-initial=no,cache-secs={},demuxer-hysteresis-secs=0,demuxer-max-bytes={}MiB,demuxer-max-back-bytes=16MiB,demuxer-seekable-cache=yes,demuxer-donate-buffer=yes", HISTORY_SECONDS + 15., live_budget_mib());
         if let Some(hls) = hls {
             // Per-file options: a channel switch must restore native probing for
@@ -526,17 +675,19 @@ impl Player {
         } else if live {
             // Bound startup analysis, not read-ahead, keyframe wait or network
             // timeout. Keep libavformat track discovery for audio and subtitles.
-            let fast_live = reqwest::Url::parse(&route.url).is_ok_and(|url| {
-                matches!(url.scheme(), "http" | "https") && {
+            let fast_live = !compat
+                && http.as_ref().is_some_and(|url| {
                     let path = url.path().to_ascii_lowercase();
                     path.ends_with(".m3u8") || path.ends_with(".ts")
-                }
-            });
+                });
             if fast_live {
                 let start = format!("{cache},{LIVE_PROBE}");
                 self.command(&["loadfile", &route.url, "replace", "-1", &start])?;
             } else {
                 self.command(&["loadfile", &route.url, "replace", "-1", &cache])?;
+            }
+            if !compat && http.is_some() {
+                self.startup_fallback = Some(PendingStart::Http(route.clone()));
             }
         } else {
             self.command(&["loadfile", &route.url, "replace"])?;
@@ -787,6 +938,9 @@ impl Player {
                 self.cancel_excerpt();
                 self.command(&["stop"])?;
                 self.entry = Entry::Stopped;
+                self.listen_for_errors(false);
+                self.transport = "";
+                self.network_failure = None;
                 self.last_seek = None;
                 self.clear_captions();
                 self.phase = "idle".into();
@@ -812,11 +966,16 @@ impl Player {
             s
         }
     }
+    fn listen_for_errors(&self, enable: bool) {
+        let level = if enable { c"warn" } else { c"no" };
+        unsafe { (self.request_logs)(self.context, level.as_ptr()) };
+    }
     fn recover_startup(&mut self, now: Instant) {
         let Some(pending) = self.startup_fallback.as_ref() else {
             return;
         };
         let deadline = match pending {
+            PendingStart::Http(_) => None,
             PendingStart::Hls { refresh, .. } => refresh.as_ref().map(|(time, _)| *time),
             PendingStart::Archive {
                 remaining,
@@ -840,6 +999,9 @@ impl Player {
             _ => return,
         }
         let result = match self.startup_fallback.take().unwrap() {
+            // Retry the original, including headers, proxy and timeshift. Do
+            // not use the short probe or arm another retry on this attempt.
+            PendingStart::Http(route) => self.open(&route, None, OpenMode::LiveRetry),
             PendingStart::Archive { remaining, .. } => self.load_archive(&remaining),
             PendingStart::Hls { original, refresh } => {
                 // A stalled window gets one refresh; a real open error still
@@ -870,6 +1032,10 @@ impl Player {
         matches!(self.phase.as_str(), "playing" | "loading")
     }
     fn drain_events(&mut self) {
+        // mpv prioritizes regular events over logs. A fast 403, for example,
+        // queues END_FILE *before* the HTTP status. Keep a copy (the pointer
+        // expires on the next wait) and decide only after draining both queues.
+        let mut finished = None;
         for _ in 0..100 {
             unsafe {
                 let event = (self.wait)(self.context, 0.0);
@@ -877,6 +1043,24 @@ impl Player {
                     break;
                 }
                 match (*event).id {
+                    2 if self.entry == Entry::Current
+                        && self.phase == "loading"
+                        && !(*event).data.is_null() =>
+                    {
+                        // MPV_EVENT_LOG_MESSAGE pointers expire at the next wait.
+                        let msg = &*(*event).data.cast::<LogMessage>();
+                        if !msg.prefix.is_null()
+                            && !msg.text.is_null()
+                            && !matches!(self.network_failure, Some(NetworkFailure::Http(_)))
+                        {
+                            if let Some(hint) = NetworkFailure::classify(
+                                CStr::from_ptr(msg.prefix).to_bytes(),
+                                &CStr::from_ptr(msg.text).to_string_lossy(),
+                            ) {
+                                self.network_failure = Some(hint);
+                            }
+                        }
+                    }
                     5 => {
                         // MPV_EVENT_COMMAND_REPLY
                         if let Some(dump) = self
@@ -898,6 +1082,7 @@ impl Player {
                         {
                             continue;
                         }
+                        finished = None;
                         self.phase = "loading".into();
                         self.ended = false;
                         self.error = None;
@@ -905,25 +1090,32 @@ impl Player {
                     // FILE_LOADED (8) only means tracks are known. Until the
                     // decoder finishes preroll the user is still connecting.
                     21 if self.entry == Entry::Current => {
+                        finished = None;
                         self.startup_fallback = None;
+                        self.listen_for_errors(false);
+                        self.network_failure = None;
                         self.phase = "playing".into();
                     }
                     7 if self.entry == Entry::Current => {
-                        self.phase = "idle".into();
-                        if !(*event).data.is_null() {
-                            let end = &*((*event).data as *const EndFile);
-                            self.ended = end.reason == 0;
-                            if end.reason == 4 {
-                                self.phase = "failed".into();
-                                self.error = Some(format!(
-                                    "媒体打开或解码失败（libmpv {}），请检查来源、网络或格式",
-                                    end.error
-                                ));
-                            }
-                        }
+                        finished = (*event).data.cast::<EndFile>().as_ref().copied();
                     }
                     _ => {}
                 }
+            }
+        }
+        if let Some(end) = finished {
+            self.listen_for_errors(false);
+            self.ended = end.reason == 0;
+            if matches!(self.startup_fallback, Some(PendingStart::Http(_)))
+                && !end.retry_http(self.network_failure)
+            {
+                self.startup_fallback = None;
+            }
+            if end.reason == MPV_END_FILE_REASON_ERROR {
+                self.phase = "failed".into();
+                self.error = Some(end.message(self.network_failure));
+            } else {
+                self.phase = "idle".into();
             }
         }
         self.recover_startup(Instant::now());
@@ -954,6 +1146,7 @@ impl Player {
             paused: self.property("pause") == "yes",
             volume: number("volume"),
             muted: self.property("mute") == "yes",
+            transport: self.transport,
             hwdec: self.property("hwdec-current"),
             codec: self.property("video-codec"),
             width: number("width"),
@@ -976,6 +1169,42 @@ impl Drop for Player {
 mod network_tests {
     use super::media_proxy;
     use hyper_util::client::proxy::matcher::Matcher;
+    #[test]
+    fn only_transport_open_failures_can_retry() {
+        use super::{EndFile, NetworkFailure as Failure};
+        let failed = EndFile {
+            reason: 4,
+            error: -13,
+        };
+        assert!(failed.retry_http(None));
+        assert!(failed.retry_http(Some(Failure::Connection)));
+        for code in [401, 403, 404, 407, 429, 503] {
+            assert!(!failed.retry_http(Some(Failure::Http(code))));
+        }
+        for (reason, error) in [(0, 0), (2, 0), (5, 0), (4, -14), (4, -15), (4, -17)] {
+            assert!(!EndFile { reason, error }.retry_http(None));
+        }
+    }
+    #[test]
+    fn network_errors_never_echo_log_contents() {
+        use super::NetworkFailure as Failure;
+        for (text, expected) in [
+            ("HTTP error 403", Failure::Http(403)),
+            ("http: HTTP error 404 Not Found", Failure::Http(404)),
+            ("tcp: Failed to resolve hostname", Failure::Dns),
+            ("TLS certificate verification failed", Failure::Tls),
+            ("Connection timed out", Failure::Timeout),
+            ("Server returned nothing", Failure::Connection),
+        ] {
+            let line = format!("{text} https://fixture.test/channel?private=example");
+            let hint = Failure::classify(b"ffmpeg", &line).unwrap();
+            assert_eq!(hint, expected);
+            assert!(!hint.description().contains("fixture"));
+            assert!(!hint.description().contains("private"));
+            assert!(Failure::classify(b"stream", &line).is_none());
+        }
+        assert!(Failure::classify(b"curl", "HTTP error 404999").is_none());
+    }
     #[test]
     fn previous_stream_events_cannot_reveal_the_new_host() {
         use super::Entry;
@@ -1251,6 +1480,41 @@ mod network_tests {
         player.recover_startup(now + 2 * PREROLL_LIMIT);
         assert!(player.startup_fallback.is_none());
         assert!(!player.property("demuxer-lavf-o").contains("http_multiple"));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn compatible_open_keeps_tls_and_stop_or_new_file_resets_the_transport() {
+        use super::{OpenMode, Player, Route};
+        use std::{net::TcpListener, path::Path};
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime");
+        let mut player = Player::new(&runtime.join("libmpv-2.dll"), 0).unwrap();
+        player.set_property("ao", "null").unwrap();
+        let sink = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let route = Route {
+            url: format!("https://{}/stream", sink.local_addr().unwrap()),
+            ..Default::default()
+        };
+        player.load_resolved(&route, None).unwrap();
+        player.control("stop", 0.).unwrap();
+        assert!(player.startup_fallback.is_none());
+        player.open(&route, None, OpenMode::LiveRetry).unwrap();
+        assert_eq!(player.property("curl-enabled"), "no");
+        assert_eq!(player.property("tls-verify"), "yes");
+        assert!(player.startup_fallback.is_none());
+        player
+            .load(&Route {
+                url: runtime
+                    .join("test-greeting.wav")
+                    .to_string_lossy()
+                    .into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(player.property("curl-enabled"), "yes");
+        assert!(player.property("stream-lavf-o").is_empty());
+        assert!(player.property("demuxer-lavf-o").is_empty());
+        assert!(player.transport.is_empty());
+        player.control("stop", 0.).unwrap();
     }
     #[test]
     fn proxy_matches_remote_streams_and_exclusions() {

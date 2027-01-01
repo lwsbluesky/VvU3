@@ -16,10 +16,11 @@ FIX=ROOT/'reports/fixtures'
 EXE=RELEASE/'vvu3.exe'
 PROOF=hashlib.sha256(EXE.read_bytes()).hexdigest()
 @contextmanager
-def app(folder):
+def app(folder, *, env_overrides=None):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
     env={k:v for k,v in os.environ.items() if not k.upper().startswith(('VVU3_','WEBVIEW2_'))}
+    env.update(env_overrides or {})
     env.update(WEBVIEW2_USER_DATA_FOLDER=str(folder/'test-webview'),WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f'--remote-debugging-port={port} --remote-debugging-address=127.0.0.1 --disable-background-networking')
     si=subprocess.STARTUPINFO();si.dwFlags|=subprocess.STARTF_USESHOWWINDOW;si.wShowWindow=0
     proc=subprocess.Popen([str(folder/'vvu3.exe')],cwd=folder,env=env,startupinfo=si,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
