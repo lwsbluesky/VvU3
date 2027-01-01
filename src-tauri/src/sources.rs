@@ -897,7 +897,7 @@ pub fn redirected_hls(route: &Route) -> Option<RedirectedHls> {
     // One short budget for the entire optional redirect hint, not the media open.
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
-        .timeout(Duration::from_millis(650))
+        .timeout(Duration::from_millis(150))
         .redirect(reqwest::redirect::Policy::limited(3))
         .user_agent(PLAYLIST_USER_AGENT)
         .build()

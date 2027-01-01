@@ -1,5 +1,5 @@
 """Isolated desktop regression. Only aggregate numbers leave the optional configured-media check."""
-from regression_desktop import app, portable, station, wait, invoke, ROOT, PROOF
+from regression_desktop import app, portable, station, wait, invoke, PORTABLE, PROOF
 import json, shutil, sys, time
 
 def measure(d, runs):
@@ -20,7 +20,7 @@ def measure(d, runs):
     return stats
 
 def configured(d):
-    source=ROOT/'dist/VvU3-V2.0.1-Portable/data'
+    source=PORTABLE/'data'
     for name in ['catalog.json','sources.json','guide.json']:
         assert 'protected' in json.loads((source/name).read_bytes())
         shutil.copy2(source/name,d/'data'/name)

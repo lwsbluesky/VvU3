@@ -56,7 +56,8 @@ def run(args):
         return 2
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    runtime = ROOT / ('dist/VvU3-V2.0.1-Portable' if args.published else 'target/release')
+    version = json.loads((ROOT/'src-tauri/tauri.conf.json').read_text(encoding='utf-8-sig'))['version']
+    runtime = ROOT / (f'dist/VvU3-V{version}-Portable' if args.published else 'target/release')
     params = {'test_ai_engine': [runtime/'vvu3-ai-engine.exe'],
               'test_offline_engine': [runtime]}
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith(('VVU3_', 'WEBVIEW2_'))}
@@ -78,7 +79,7 @@ if __name__ == '__main__':
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--published', action='store_true')
     parser.add_argument('--desktop', help=argparse.SUPPRESS)
-    parser.add_argument('--cases', nargs='+', choices=CASES + ['test_subtitle_frames', 'benchmark_resources', 'benchmark_captions'])
+    parser.add_argument('--cases', nargs='+', choices=CASES + ['test_subtitle_frames', 'benchmark_tune', 'benchmark_resources', 'benchmark_captions'])
     args = parser.parse_args()
     if args.desktop:
         sys.exit(run(args))

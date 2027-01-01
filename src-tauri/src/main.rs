@@ -951,6 +951,7 @@ fn main() {
             sources::source_menu,
             close_player,
             multi::window_mode,
+            desktop::video_cursor,
             multi::view_pointer
         ])
         .run(tauri::generate_context!())

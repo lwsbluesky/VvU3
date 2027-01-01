@@ -84,9 +84,18 @@ impl Default for Settings {
             subtitle_position: "bottom".into(),
             subtitle_order: "below".into(),
             record_captions: false,
-            theme: "glass".into(),
+            theme: "dark".into(),
             ai_provider: "custom".into(),
         }
+    }
+}
+#[test]
+fn missing_theme_defaults_to_dark_but_saved_choices_survive() {
+    let old: Settings = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.theme, "dark");
+    for theme in ["light", "glass", "dark"] {
+        let saved: Settings = serde_json::from_value(serde_json::json!({"theme":theme})).unwrap();
+        assert_eq!(saved.theme, theme);
     }
 }
 impl Settings {

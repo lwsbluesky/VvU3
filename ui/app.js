@@ -34,7 +34,11 @@ function refreshViewport() {
   if(!invoke) return;
   if(typeof layoutStudio==='function')layoutStudio();
 }
-function showDialog(id) { $(id).showModal(); refreshViewport(); }
+function showDialog(id) {
+  $(id).showModal();
+  if(typeof resetCursorTimer==='function')resetCursorTimer(false);
+  refreshViewport();
+}
 function closeDialog(id) { $(id).close(); refreshViewport(); }
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>closeDialog(b.dataset.close));
 document.querySelectorAll('dialog').forEach(d=>d.addEventListener('close',refreshViewport));
@@ -69,7 +73,7 @@ function renderRows(onlyIfMoved=false) {
     const name=document.createElement('strong');name.textContent=c.name;const group=document.createElement('small');group.textContent=(c.routes>1?`${c.routes} 条线路 · `:'')+(c.now||c.group)+(c.replay?' · 回看':'');group.title=c.group;copy.append(name,group);
     const star=document.createElement('button');star.className='star'+(c.favorite?' on':'');star.textContent=c.favorite?'★':'☆';star.title=c.favorite?'取消收藏':'收藏';star.setAttribute('aria-label',star.title+' '+c.name);
     star.onclick=e=>{e.stopPropagation();attempt(()=>toggleFavorite(c));};
-    row.onclick=()=>attempt(()=>playListedChannel(c));row.onkeydown=e=>{if(e.target===row&&(e.key==='Enter'||e.key===' ')){e.preventDefault();attempt(()=>playListedChannel(c));}};
+    row.onclick=()=>attempt(()=>playListedChannel(c));row.onkeydown=e=>{if(e.target===row&&e.key===' '){e.preventDefault();attempt(()=>playListedChannel(c));}};
     row.append(n,avatar,copy,star);frag.append(row);
   }
   $('channel-rows').replaceChildren(frag);
@@ -137,7 +141,9 @@ async function play(c,route=0,replay=null,sourceId=catalogSource) {
   if(serial!==tuneSerial)return false;
   pendingTune=0;session=key;
   showPlayingChannel(c,route,replay?{...replay,id:c.id,route,returnAttempted:false}:null,sourceId);
-  refreshViewport();message('正在等待媒体画面');schedulePoll(35);return true;
+  refreshViewport();message('正在等待媒体画面');
+  // Check promptly during preroll only; slow connections revert to the normal cadence.
+  fastPollUntil=performance.now()+1500;schedulePoll(16);return true;
 }
 function showPlayingChannel(c,route,replay,source=catalogSource){
   watching=c.id?{source,channel:c}:null;
@@ -200,7 +206,7 @@ function time(value) {const s=Math.floor(Math.max(0,value||0));return `${Math.fl
 function diagnosticRow(label,value){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=String(value??'—');$('diagnostics').append(dt,dd);}
 function renderDiagnostics(data) {
   const p=data.playback||{};$('diagnostics').replaceChildren();
-  [['应用版本','2.0.1 · 开发预览'],['播放状态',p.phase||'内核不可用'],['会话代次',`${data.session.generation} / epoch ${data.session.epoch}`],['视频编码',p.codec||'—'],['分辨率',p.width?`${p.width} × ${p.height}`:'—'],['实际硬解',p.hwdec||'尚无信息'],['解码丢帧',p.dropped??'—'],['媒体位置',time(p.position)],['数据模式',data.portable?'便携（当前 Windows 用户保护）':'系统用户目录 · VvU3-V2'],['AI 进程',data.aiEnabled?'已启动':'未启动'],['错误',data.initialError||p.error||'无']].forEach(([a,b])=>diagnosticRow(a,b));
+  [['应用版本','2.0.2 · 开发预览'],['播放状态',p.phase||'内核不可用'],['会话代次',`${data.session.generation} / epoch ${data.session.epoch}`],['视频编码',p.codec||'—'],['分辨率',p.width?`${p.width} × ${p.height}`:'—'],['实际硬解',p.hwdec||'尚无信息'],['解码丢帧',p.dropped??'—'],['媒体位置',time(p.position)],['数据模式',data.portable?'便携（当前 Windows 用户保护）':'系统用户目录 · VvU3-V2'],['AI 进程',data.aiEnabled?'已启动':'未启动'],['错误',data.initialError||p.error||'无']].forEach(([a,b])=>diagnosticRow(a,b));
 }
 function poll(fresh=false) {
   if(!invoke)return Promise.resolve();
@@ -321,10 +327,10 @@ function playbackKey(e){
     e.preventDefault();
     if(e.repeat)return;
     if(enterTap){cancelEnter();void attempt(toggleFullscreen);return;}
-    const button=e.target.tagName==='BUTTON'?e.target:null;
+    const control=e.target.tagName==='BUTTON'||e.target.classList?.contains('channel-row')?e.target:null;
     enterTap={timer:setTimeout(()=>{
       enterTap=null;
-      if(button&&document.activeElement===button&&!document.querySelector('dialog[open]'))button.click();
+      if(control&&document.activeElement===control&&!document.querySelector('dialog[open]'))control.click();
     },400)};
     return;
   }
@@ -362,14 +368,14 @@ document.addEventListener('DOMContentLoaded',()=>attempt(async()=>{
   setTimeout(()=>attempt(finish),600); // Minimized windows can suspend animation frames.
 
 }));
-let pollTimer;
+let pollTimer,fastPollUntil=0;
 function schedulePoll(delay){
   if(pollTimer)clearTimeout(pollTimer);
   pollTimer=setTimeout(async()=>{
     pollTimer=null;await poll();
     if(pollTimer)return;
     const connecting=activePlayback&&!pendingTune&&(!lastStatus||lastStatus.session?.generation!==session.generation||lastStatus.playback?.phase==='loading');
-    schedulePoll(connecting?60:activePlayback||$('diagnostics-dialog').open?750:2500);
+    schedulePoll(connecting?(performance.now()<fastPollUntil?16:60):activePlayback||$('diagnostics-dialog').open?750:2500);
   },delay);
 }
 schedulePoll(750);

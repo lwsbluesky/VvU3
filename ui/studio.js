@@ -289,6 +289,7 @@ const viewControls=$('view-controls');
 let channelsOpen=false;
 function setChannelsOpen(open){
   channelsOpen=!!open&&cinema&&!floating;
+  resetCursorTimer();
   document.body.classList.toggle('channels-open',channelsOpen);
   $('view-channels').setAttribute('aria-expanded',String(channelsOpen));
   if(channelsOpen){
@@ -311,6 +312,28 @@ $('close-channels').onclick=()=>setChannelsOpen(false);
 
 let cinema=false, floating=false, borderless=false, controlsTimer=0, pointerPosition, pointerBusy=false;
 let windowWork=Promise.resolve(), pendingWindowChanges=0;
+// The WebView and the native video host cover different parts of the screen.
+// Use one inactivity deadline, independent of the toolbar's hover timeout.
+let cursorTimer=0;
+function setCursorIdle(idle){
+  const classes=document.body.classList;
+  if(classes.contains('cursor-idle')===idle)return;
+  classes.toggle('cursor-idle',idle);
+  if(invoke)void attempt(()=>call('video_cursor',{hidden:idle}));
+}
+function resetCursorTimer(arm=true){
+  clearTimeout(cursorTimer);
+  setCursorIdle(false);
+  if(!arm||!cinema||floating||channelsOpen||document.querySelector('dialog[open]'))return;
+  cursorTimer=setTimeout(()=>{
+    if(!sliding&&!document.querySelector('dialog[open]'))setCursorIdle(true);
+  },3000);
+}
+function pointerMoved(){
+  if(!cinema)return;
+  resetCursorTimer();
+  revealViewControls();
+}
 function hideViewControls(){
   clearTimeout(controlsTimer);
   viewControls.hidden=true;
@@ -343,6 +366,7 @@ async function updateWindow(change){
     cinema=viewing;floating=small;
     if(channelsOpen)setChannelsOpen(false);
     pointerPosition=undefined;
+    resetCursorTimer();
     document.body.classList.toggle('cinema',viewing);
     document.body.classList.toggle('floating',floating);
     $('exit-cinema').textContent=floating?'恢复窗口':'回到正常模式';
@@ -368,6 +392,10 @@ function toggleFullscreen(){return changeWindow(async mode=>{
 });}
 function videoClick({videoId,double=false}){
   if(menuOpen||document.querySelector('dialog[open]'))return;
+  // Native video clicks do not change the WebView's focused channel/button.
+  cancelEnter();
+  resetCursorTimer();
+  surface.focus({preventScroll:true});
   if(channelsOpen){setChannelsOpen(false);return;}
   if(floating){if(double)$('exit-cinema').click();return;}
   if(!extraPanes.length){if(double)void attempt(toggleFullscreen);return;}
@@ -402,7 +430,12 @@ $('exit-cinema').onclick=()=>attempt(()=>changeWindow(async mode=>{
 for(const [from,to] of [['view-previous','previous'],['view-next','next'],['view-pause','pause'],['view-mute','mute'],['view-return','return-live']])
   $(from).onclick=()=>{revealViewControls();$(to).click();};
 new ResizeObserver(refreshViewport).observe(viewControls);
-document.addEventListener('pointermove',()=>{if(cinema)revealViewControls();});
+document.addEventListener('pointermove',pointerMoved);
+document.addEventListener('pointerdown',()=>resetCursorTimer(),true);
+document.addEventListener('pointerup',()=>resetCursorTimer(),true);
+window.addEventListener('blur',()=>resetCursorTimer(false));
+window.addEventListener('focus',()=>resetCursorTimer());
+document.querySelectorAll('dialog').forEach(d=>d.addEventListener('close',()=>resetCursorTimer()));
 document.addEventListener('keydown',e=>{
   if(document.querySelector('dialog[open]'))return;
   if(e.key==='Escape'&&channelsOpen){e.preventDefault();setChannelsOpen(false);if(!cinema)return;}
@@ -417,13 +450,12 @@ setInterval(async()=>{
   try{
     const point=await call('view_pointer');
     if(!cinema)return;
-    if(point&&pointerPosition!==undefined&&point.join()!==pointerPosition?.join())revealViewControls();
-    if(!point&&pointerPosition)hideViewControls();
+    if(point&&point.join()!==pointerPosition?.join())pointerMoved();
+    if(!point&&pointerPosition){resetCursorTimer(false);hideViewControls();}
     pointerPosition=point;
   }catch{pointerPosition=null;}
   finally{pointerBusy=false;}
 },100);
-$('player-ai-open').onclick=()=>$('ai-open').click();
 $('reconnect').onclick=()=>attempt(()=>retune(Number($('route').value||0),activeReplay));
 const clockFormat=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
 function updateClock(){setText('clock',clockFormat.format(new Date()));setTimeout(updateClock,60000-Date.now()%60000);}
@@ -474,7 +506,7 @@ const appearance=document.createElement('section');appearance.innerHTML=[
  '<p class="muted">高度和宽度可填 1–100。选“从底部向上”并填 40%，双语字幕就居中显示在距底边 40% 的线上。靠近边缘时自动避让，长字幕按宽度换行。</p>',
  '<div class="subtitle-preview" aria-label="字幕位置预览"><div id="preview-region"><span id="preview-original">Hello, VVU3!</span><span id="preview-translation">你好，VVU3！</span></div></div>',
  checkField('setting-record_captions','自动保存字幕原文与译文到本地'),'<p class="muted">本地记录使用当前 Windows 用户加密保护。可在“文字记录”中查看和导出；导出的 TXT 是普通文本。</p>',
- '<h3>外观与观看</h3>',selectField('setting-theme','界面外观',[['glass','深色毛玻璃'],['light','浅色毛玻璃'],['dark','纯深色']])
+ '<h3>外观与观看</h3>',selectField('setting-theme','界面外观',[['dark','纯深色'],['glass','深色毛玻璃'],['light','浅色毛玻璃']])
 ].join('');
 const form=$('settings-form');form.insertBefore(appearance,$('settings-save'));
 const providerLabel=document.createElement('label');providerLabel.innerHTML=selectField('setting-ai_provider','翻译服务',[['custom','自定义兼容服务'],['deepseek','DeepSeek'],['openai','OpenAI'],['siliconflow','硅基流动']]);form.insertBefore(providerLabel,$('setting-ai_endpoint').parentElement);
@@ -509,7 +541,7 @@ openSettings=async function(focusSpeech=false){
   await refreshModels();
 };
 function collectSettings(){const settings={};for(const key of settingFields){const e=$('setting-'+key);settings[key]=e.type==='checkbox'?e.checked:e.type==='number'?Number(e.value):e.value.trim();}settings.language_models={};for(const [lang] of modelLanguages){const v=$('model-'+lang).value;if(v)settings.language_models[lang]=v;}return settings;}
-function applyTheme(){document.body.dataset.theme=settingsView?.theme||'glass';}
+function applyTheme(){document.body.dataset.theme=settingsView?.theme||'dark';}
 function updateSubtitlePreview(){
   const value=key=>$('setting-subtitle_'+key).value;
   const percent=key=>Math.min(100,Math.max(1,Number(value(key))||1));

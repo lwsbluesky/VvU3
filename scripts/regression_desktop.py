@@ -8,7 +8,9 @@ from feature_fixture_server import png
 ROOT=Path(__file__).resolve().parents[1]
 OUT=Path(os.environ.get('VVU3_QA_OUT',ROOT/'reports/regression-20261230/evidence'))
 OUT.mkdir(parents=True,exist_ok=True)
-RELEASE=ROOT/'dist/VvU3-V2.0.1-Portable' if os.environ.get('VVU3_QA_PUBLISHED')=='1' else ROOT/'target/release'
+VERSION=json.loads((ROOT/'src-tauri/tauri.conf.json').read_text(encoding='utf-8-sig'))['version']
+PORTABLE=ROOT/f'dist/VvU3-V{VERSION}-Portable'
+RELEASE=PORTABLE if os.environ.get('VVU3_QA_PUBLISHED')=='1' else ROOT/'target/release'
 LIBRARIES=RELEASE if (RELEASE/'portable.flag').is_file() else ROOT/'runtime'
 FIX=ROOT/'reports/fixtures'
 EXE=RELEASE/'vvu3.exe'

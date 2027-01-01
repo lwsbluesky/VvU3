@@ -117,7 +117,10 @@ def run(folder, srv):
         wait(lambda: js('reservations.length===1 && !!catalogSource && sourceData?.selected===catalogSource'))
         assert js('reservations[0].source!==catalogSource && channelIndex.has(reservations[0].id)')
         js("showProgrammeNotices(reservations[0].start-60);document.querySelector('.programme-notice button').click()")
-        wait(lambda: js('current===channels[0].id && activePlayback && !reservations.length && !pendingTune && lastStatus.playback.phase==="playing"'))
+        # Switching sources clears the old catalog before the async load. The
+        # old and new rows have identical IDs; require the new owner as well.
+        wait(lambda: js('''source=>catalogSource===source && channels.length>0 &&
+            current===channels[0].id && !reservations.length && videoReady()''', original_source))
         assert js('catalogSource')==original_source
         print('PASS encrypted persistence on restart and cross-source click with duplicate channel IDs')
 

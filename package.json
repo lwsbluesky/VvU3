@@ -1,6 +1,6 @@
 {
   "name": "vvu3-v2",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "private": true,
   "scripts": {
     "dev": "tauri dev",

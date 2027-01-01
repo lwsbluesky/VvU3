@@ -34,7 +34,7 @@ function rig(options={}){
   };
   const ctx=vm.createContext({window:{__TAURI__:{core:{invoke}},addEventListener(){}},
     document:{querySelector:()=>null,getElementById:get,createElement:element,createDocumentFragment:element,querySelectorAll:selector=>selector==='#guide-rows .reserve'?get('guide-rows').children[0]?.children.flatMap(r=>r.children.filter(b=>b.className==='reserve'))||[]:[],addEventListener(){}},
-    ResizeObserver:class{observe(){}},setInterval(){},setTimeout(){},clearTimeout(){},loadingOverlay:{cancel(){}}
+    ResizeObserver:class{observe(){}},performance,setInterval(){},setTimeout(){},clearTimeout(){},loadingOverlay:{cancel(){}}
   });
   for(const file of ['app.js','features.js','reservations.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'../ui',file),'utf8'),ctx);
   vm.runInContext("channels=[{id:'test',name:'测试频道',group:'新闻',now:'直播节目',routes:2}];current='test';channelIndex.set(current,channels[0]);catalogSource='qa';let sourceSaving=false;",ctx);
@@ -296,6 +296,17 @@ test('double Enter toggles once, ignores repeats, editing and slow presses',()=>
   key(ctx,'Enter');assert.equal(toggles,1);
   key(ctx,'Enter');key(ctx,'Enter');assert.equal(toggles,2);
   ctx.document.querySelector=()=>({});assert.equal(key(ctx,'Enter'),false);
+});
+test('Enter on a focused channel defers a single tune and never retunes on double Enter',()=>{
+  const {ctx}=rig();let tunes=0,toggles=0,fire;
+  const row={tagName:'DIV',classList:{contains:name=>name==='channel-row'},click:()=>++tunes};
+  ctx.document.activeElement=row;
+  ctx.toggleFullscreen=()=>++toggles;
+  ctx.setTimeout=fn=>{fire=fn;return 1;};ctx.clearTimeout=()=>{fire=null;};
+  assert.ok(key(ctx,'Enter',{target:row}));assert.equal(tunes,0);
+  key(ctx,'Enter',{target:row});assert.equal(fire,null);assert.equal(toggles,1);
+  assert.equal(tunes,0);key(ctx,'Enter',{target:row});fire();assert.equal(tunes,1);
+  key(ctx,'Enter',{target:row});ctx.document.activeElement=null;fire();assert.equal(tunes,1);
 });
 test('consecutive 15-second steps use the new epoch and cannot spill into another channel',async()=>{
   const {ctx,calls}=rig();

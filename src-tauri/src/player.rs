@@ -101,6 +101,10 @@ fn live_budget_mib() -> u64 {
     512
 }
 
+// Limit analysed media time per live file. Keep normal network buffering and
+// track discovery: captions may need metadata long after the first frame.
+const LIVE_PROBE: &str = "demuxer-lavf-analyzeduration=0.25";
+
 pub enum HlsKind {
     Variant,
     Media,
@@ -507,8 +511,7 @@ impl Player {
             // Skipping discovery can play H.264/AAC but leave the demuxer
             // without dimensions / sample rate. Then dump-cache cannot write
             // a header, even if captions are enabled long after the first frame.
-            let start =
-                format!("{cache},demuxer-lavf-probe-info=yes,demuxer-lavf-analyzeduration=1");
+            let start = format!("{cache},demuxer-lavf-probe-info=yes,{LIVE_PROBE}");
             if self
                 .command(&["loadfile", &hls.url, "replace", "-1", &start])
                 .is_err()
@@ -521,14 +524,16 @@ impl Player {
                     .then(|| (Instant::now() + PREROLL_LIMIT, hls.url)),
             });
         } else if live {
-            let playlist = route
-                .url
-                .split(['?', '#'])
-                .next()
-                .is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"));
-            if playlist {
-                // Limit the amount of media analysed, not the connection timeout.
-                let start = format!("{cache},demuxer-lavf-analyzeduration=1");
+            // Bound startup analysis, not read-ahead, keyframe wait or network
+            // timeout. Keep libavformat track discovery for audio and subtitles.
+            let fast_live = reqwest::Url::parse(&route.url).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https") && {
+                    let path = url.path().to_ascii_lowercase();
+                    path.ends_with(".m3u8") || path.ends_with(".ts")
+                }
+            });
+            if fast_live {
+                let start = format!("{cache},{LIVE_PROBE}");
                 self.command(&["loadfile", &route.url, "replace", "-1", &start])?;
             } else {
                 self.command(&["loadfile", &route.url, "replace", "-1", &cache])?;

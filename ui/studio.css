@@ -11,3 +11,5 @@ body[data-theme=light] .model-actions button.model-delete{color:#a32437}
 #model-remove-dialog{max-width:min(400px,90vw)}
 #model-remove-dialog .model-actions{margin-top:20px}
 #models-feedback:empty{display:none}
+body.cinema.cursor-idle:not(.floating),body.cinema.cursor-idle:not(.floating) *{cursor:none!important}
+#video-surface:focus{outline:none}

@@ -8,7 +8,7 @@ import threading
 import time
 
 from regression_desktop import Fixture, OUT, PROOF, app, invoke, portable, station, wait
-from test_mouse_playback import u, windows
+from test_mouse_playback import mouse, u, windows
 
 
 class RollingHls(Fixture):
@@ -100,8 +100,48 @@ def exercise(page, srv):
              invoke(page, 'window_mode')['fullscreen'] == expected)
 
     first = playing(1)
+    assert invoke(page, 'get_settings')['theme'] == 'dark'
+    assert js("document.body.dataset.theme==='dark' && !$('player-ai-open') && !!$('ai-open')")
+    js("$('ai-open').click()")
+    wait(lambda: js("$('ai-dialog').open"))
+    js("closeDialog('ai-dialog')")
+    playing(1)
     time.sleep(1.5)
     assert set(srv.segments) == {'1'}, srv.segments
+    # Selecting a row leaves it focused until a native video click hands
+    # keyboard control back to the surface. Neither Enter may reload the row.
+    js("document.querySelector('.channel-row.selected').focus()")
+    press('Enter', 2); fullscreen(True)
+    press('Escape'); fullscreen(False)
+    assert status()['session'] == first['session']
+    x, y = js('''(()=>{
+      const row=document.querySelector('.channel-row.selected'),r=row.getBoundingClientRect();
+      return [r.left+r.width/2,r.top+r.height/2];
+    })()''')
+    for kind in ['mousePressed','mouseReleased']:
+        page.send('Input.dispatchMouseEvent',type=kind,button='left',x=x,y=y,clickCount=1)
+    wait(lambda: status()['session'] != first['session'])
+    first = playing(1)
+    assert js("document.activeElement.matches('.channel-row.selected')")
+    mouse(hosts()[0])
+    wait(lambda: js('document.activeElement===surface'))
+    press('Enter', 2); fullscreen(True)
+    assert status()['session'] == first['session']
+    # On an inactive desktop the system cursor is not available. Exercise
+    # stationary, motion, rearm and exit without moving the user's pointer.
+    hidden = "getComputedStyle(surface).cursor==='none'"
+    time.sleep(2.5)
+    assert not js(hidden)
+    wait(lambda: js(hidden), 1.5)
+    assert u.SendMessageW(hosts()[0], 0x20, hosts()[0], 1 | (0x200 << 16)) == 1
+    page.send('Input.dispatchMouseEvent', type='mouseMoved', x=70, y=70)
+    wait(lambda: not js(hidden), 1)
+    time.sleep(2.5)
+    assert not js(hidden)
+    wait(lambda: js(hidden), 1.5)
+    press('Escape'); fullscreen(False)
+    assert not js(hidden)
+    print('PASS dark default, single subtitle entry, focused row, native click and 3 s cursor idle', flush=True)
     js("$('next').focus()")
     press('Enter', 2); fullscreen(True)
     press('Enter', 2); fullscreen(False)

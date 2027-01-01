@@ -46,6 +46,7 @@ mod native {
         pub static VIDEO_CLICK: RefCell<Option<tauri::ipc::Channel<VideoClick>>> = const { RefCell::new(None) };
         static NEXT_VIDEO: Cell<i32> = const { Cell::new(1) };
         static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+        static IDLE_CURSOR: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     }
     #[derive(Clone, Copy)]
     struct Drag {
@@ -83,8 +84,44 @@ mod native {
             });
         }
     }
+    // Never change ShowCursor's counter: WebView controls, other windows and
+    // other apps must keep their own cursor. Apply immediately only over a host.
+    pub fn video_cursor(main: HWND, hidden: bool) {
+        unsafe {
+            let mut point = POINT { x: 0, y: 0 };
+            let located = GetCursorPos(&mut point) != 0;
+            IDLE_CURSOR.set(hidden.then_some((point.x, point.y)));
+            if !located {
+                return;
+            }
+            let hit = WindowFromPoint(point);
+            let mut host = FindWindowExW(main, null_mut(), CLASS, null());
+            while !host.is_null() {
+                if hit == host || IsChild(host, hit) != 0 {
+                    SetCursor(if hidden {
+                        null_mut()
+                    } else {
+                        LoadCursorW(null_mut(), IDC_ARROW)
+                    });
+                    break;
+                }
+                host = FindWindowExW(main, host, CLASS, null());
+            }
+        }
+    }
     unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
+            WM_SETCURSOR if IDLE_CURSOR.get().is_some() => {
+                // A real move restores the arrow immediately, even before the
+                // next view_pointer poll. Ignore layout-only cursor messages.
+                let mut point = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut point) != 0 && IDLE_CURSOR.get() != Some((point.x, point.y)) {
+                    IDLE_CURSOR.set(None);
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                SetCursor(null_mut());
+                1
+            }
             // libmpv's child is disabled for input. Capture only the floating
             // drag, never transfer keyboard focus away from the WebView.
             WM_LBUTTONDOWN => {
@@ -273,6 +310,16 @@ pub fn video_id(_: isize) -> i32 {
 #[cfg(not(windows))]
 pub fn create_video(_: &Window) -> Result<isize, String> {
     Err("多画面当前支持 Windows".into())
+}
+
+#[tauri::command]
+pub fn video_cursor(window: Window, hidden: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    native::video_cursor(
+        window.hwnd().map_err(|_| "窗口不可用")?.0 as _,
+        hidden && window.is_fullscreen().unwrap_or(false),
+    );
+    Ok(())
 }
 
 pub async fn menu(
