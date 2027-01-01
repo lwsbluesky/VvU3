@@ -89,8 +89,10 @@ def run():
         js("closeDialog('settings-dialog');play(channels[0])")
         wait(lambda:js("lastStatus.playback.phase==='playing' && lastStatus.playback.position>.25"))
         assert not command('get_settings')['record_captions']
-        wait(lambda:js("$('caption-summary').textContent==='本地译文'"),22)
-        v=command('caption_status')
+        # Check the snapshot that populated the visible summary. A separate
+        # caption_status call can already be on the next, untranslated cue.
+        v=wait(lambda:js("""lastStatus?.session.generation===session.generation &&
+            $('caption-summary').textContent==='本地译文' && lastStatus.captions"""),22)
         assert v['enabled'] and v['source']=='offline' and v['original'] and v['translation']=='本地译文'
         assert v['sequence']>=1 and not command('get_journal')
         assert js("call('delete_model',{id:'tiny'}).then(()=>false,e=>errorText(e).includes('正在使用'))")
@@ -105,8 +107,10 @@ def run():
         js('play(channels[1])');wait(lambda:command('caption_status')['enabled'])
         wait(lambda:command('caption_status')['translation']=='本地译文',20)
         before=command('caption_status')['sequence']
-        cfg=command('get_settings');cfg.update(record_captions=True);command('save_settings',settings=cfg)
-        assert command('caption_status')['sequence']>=before
+        revision=command('status')['captionRevision']
+        cfg=command('get_settings');cfg.update(record_captions=True,subtitle_size=37,subtitle_align='left')
+        command('save_settings',settings=cfg)
+        assert command('caption_status')['sequence']>=before and command('status')['captionRevision']==revision
         wait(lambda:command('get_journal'),15)
         cfg.update(translate_subtitles=False,record_captions=False);command('save_settings',settings=cfg)
         wait(lambda:not command('caption_status')['enabled'] and not js('captionStarting'))

@@ -24,7 +24,10 @@ with sync_playwright() as p:
   if(cmd==='fullscreen'){m.fullscreen=!m.fullscreen;return;}
   if(cmd==='get_guide')return {programmes:[],now:Math.floor(Date.now()/1000),replayDays:7};
   if(cmd==='status')return {session:{generation:m.generation,epoch:0},playback:{phase:m.phase,buffering:m.buffering},captions:{},profileSubtitles:true};
-  if(cmd==='get_settings')return {theme:'glass',record_captions:false};
+  if(cmd==='get_settings')return {theme:'glass',record_captions:false,asr_mode:'offline',
+    subtitle_size:28,subtitle_original_size:28,subtitle_color:'#74e4cf',subtitle_original_color:'#ffffff',
+    subtitle_height:20,subtitle_width:90,subtitle_margin:30,subtitle_position:'bottom',
+    subtitle_order:'below',subtitle_align:'center',target_language:'auto',epg_timezone_minutes:480,replay_shift_minutes:0};
   if(cmd==='multi_status'||cmd==='model_status'||cmd==='programme_reservations')return [];
   if(cmd==='list_sources')return {profiles:[{id:'test',name:'Gary',count:10}],selected:'test'};
   if(cmd==='window_mode')return {fullscreen:!!m.fullscreen,maximized:false};
@@ -108,7 +111,27 @@ with sync_playwright() as p:
   }'''),(width,height)
   page.evaluate('renderPanes([])')
   assert page.locator('#multi-exit').is_hidden()
+  page.locator('#settings-open').click()
+  for panel in ['playback','speech','translation','style']:
+   page.locator(f'[aria-controls="settings-{panel}"]').click()
+   assert page.locator(f'#settings-{panel}').is_visible()
+   assert page.locator('#settings-content').evaluate('e=>e.scrollWidth<=e.clientWidth')
+   page.locator('#settings-content').evaluate('e=>e.scrollTop=e.scrollHeight')
+   page.locator('#settings-save').click(trial=True)
+   page.locator('#settings-dialog [data-close]').click(trial=True)
+  page.locator('#settings-content').evaluate('e=>e.scrollTop=0')
+  page.screenshot(path=str(out/f'settings-style-{width}.png'))
+  page.locator('#settings-dialog [data-close]').click()
   results.append({'size':[width,height],**metrics})
+ guide=page.locator('#guide-open')
+ assert guide.get_attribute('aria-pressed')=='true' and page.locator('#guide-panel').is_visible()
+ guide.click()
+ page.locator('.channel-row').nth(2).click()
+ assert guide.get_attribute('aria-pressed')=='false' and page.locator('#guide-panel').is_hidden()
+ guide.click()
+ assert page.locator('#guide-panel').is_visible() and page.locator('#guide-channel').input_value()=='2'
+ page.locator('#guide-close').click()
+ assert guide.get_attribute('aria-pressed')=='false' and page.locator('#guide-panel').is_hidden()
  # Confirm that the management and confirmation controls are usable at minimum width.
  page.locator('#source-manage').click()
  page.locator('#source-manager').wait_for()

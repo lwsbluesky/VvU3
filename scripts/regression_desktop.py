@@ -314,6 +314,7 @@ def regression():
                     wait(lambda:js("!$('settings-save').disabled && document.body.dataset.theme")==theme)
                     assert settings()['theme']==theme and not js("$('settings-dialog').open")
                 js('openSettings()')
+                js("document.querySelector('[aria-controls=settings-style]').click()")
                 js("$('setting-subtitle_size').value=32;$('setting-subtitle_height').value=20;$('setting-subtitle_position').value='bottom';$('setting-subtitle_order').value='translation_only';$('setting-subtitle_align').value='right';updateSubtitlePreview()")
                 # The preview is a miniature of the player's 720-unit canvas.
                 # Verify actual rendered scale and alignment rather than a CSS literal.

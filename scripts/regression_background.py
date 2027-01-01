@@ -80,7 +80,7 @@ if __name__ == '__main__':
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--published', action='store_true')
     parser.add_argument('--desktop', help=argparse.SUPPRESS)
-    parser.add_argument('--cases', nargs='+', choices=CASES + ['test_installer_http', 'test_subtitle_frames', 'benchmark_tune', 'benchmark_resources', 'benchmark_captions'])
+    parser.add_argument('--cases', nargs='+', choices=CASES + ['test_installer_http', 'test_subtitle_frames', 'test_subscription_replay', 'benchmark_tune', 'benchmark_resources', 'benchmark_captions'])
     args = parser.parse_args()
     if args.desktop:
         sys.exit(run(args))

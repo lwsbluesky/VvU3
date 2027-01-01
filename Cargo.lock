@@ -4147,7 +4147,7 @@ dependencies = [
 
 [[package]]
 name = "vvu3"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -4166,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "vvu3-ai-engine"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "libloading 0.8.9",
  "reqwest 0.12.28",
@@ -4177,7 +4177,7 @@ dependencies = [
 
 [[package]]
 name = "vvu3-core"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "quick-xml 0.41.0",
  "regex",

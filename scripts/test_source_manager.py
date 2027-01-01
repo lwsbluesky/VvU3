@@ -46,6 +46,20 @@ def exercise(folder, srv, page):
     click('picture-only');check('!borderless');assert layout()==[True,True]
     print('PASS native maximize, full screen, exit, borderless and restore',flush=True)
     click('ai-open');click('ai-settings');check("$('settings-dialog').open && modelEntries.length")
+    assert js("""(()=>{
+        const content=$('settings-content'), dialog=$('settings-dialog');
+        const close=dialog.querySelector('[data-close]'), save=$('settings-save');
+        const pinned=()=>[close,save].map(el=>el.getBoundingClientRect().y);
+        const before=pinned();
+        content.scrollTop=content.scrollHeight;
+        return dialog.offsetWidth>=Math.min(800,innerWidth*.9) && content.scrollTop>0 &&
+            pinned().every((y,i)=>before[i]===y) && [close,save].every(el=>{
+              const r=el.getBoundingClientRect();
+              return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+            });
+    })()""")
+    js("document.querySelector('[aria-controls=settings-style]').click()")
+    assert js("$('settings-content').scrollTop===0 && $('setting-subtitle_size').offsetWidth>0")
     js("$('setting-subtitle_size').value=100;$('settings-save').click()")
     check("!$('settings-save').disabled && $('settings-status').textContent.includes('范围')")
     assert js("$('settings-dialog').open")

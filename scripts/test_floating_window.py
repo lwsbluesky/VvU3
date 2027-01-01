@@ -63,7 +63,7 @@ def exercise(page, srv):
         until('floating view', lambda: js('floating && cinema && !windowBusy'))
         assert mode() == dict(floating=True, fullscreen=False, maximized=False, decorated=False, alwaysOnTop=True)
         until('native floating window topmost style',topmost)
-        assert js('''['.sidebar','#guide-panel','.topbar','.transport','#view-pin','#view-floating']
+        assert js('''['.sidebar','#guide-panel','.topbar','.transport','#view-pin','#view-floating','#view-subtitles']
             .every(s=>!document.querySelector(s).getBoundingClientRect().width)''')
         until('small viewport', lambda: js('innerWidth<=482 && innerHeight<=272'))
         assert js('Math.abs(innerWidth/innerHeight-16/9)<.02 && innerWidth>=319')

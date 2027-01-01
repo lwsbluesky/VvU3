@@ -152,6 +152,46 @@ impl Settings {
             && !self.ai_endpoint.trim().is_empty()
             && !self.ai_model.trim().is_empty()
     }
+
+    // Only inputs to recognition, language routing and translation invalidate
+    // queued audio, translations and the active worker's context.
+    fn caption_pipeline_changed(&self, old: &Self) -> bool {
+        self.asr_mode != old.asr_mode
+            || self.asr_endpoint != old.asr_endpoint
+            || self.asr_model != old.asr_model
+            || self.asr_key != old.asr_key
+            || self.asr_language != old.asr_language
+            || self.offline_model != old.offline_model
+            || self.language_models != old.language_models
+            || self.language_action != old.language_action
+            || self.ai_provider != old.ai_provider
+            || self.ai_endpoint != old.ai_endpoint
+            || self.ai_model != old.ai_model
+            || self.ai_key != old.ai_key
+            || self.translate_subtitles != old.translate_subtitles
+            || self.target_language != old.target_language
+            || self.skip_target_language != old.skip_target_language
+    }
+}
+#[test]
+fn appearance_preserves_caption_workers_but_language_and_service_changes_restart_them() {
+    let old = Settings::default();
+    let mut next = Settings {
+        subtitle_font: "Arial".into(),
+        subtitle_original_size: Some(42),
+        subtitle_order: "translation_only".into(),
+        subtitle_position: "top".into(),
+        subtitle_color: "#123456".into(),
+        record_captions: true,
+        theme: "light".into(),
+        ..old.clone()
+    };
+    assert!(!next.caption_pipeline_changed(&old));
+    next.target_language = "zh".into();
+    assert!(next.caption_pipeline_changed(&old));
+    next.target_language.clone_from(&old.target_language);
+    next.asr_key.push('x');
+    assert!(next.caption_pipeline_changed(&old));
 }
 pub struct Features {
     pub guide_epoch: AtomicU64,
@@ -359,23 +399,28 @@ pub fn save_settings(state: State<'_, Shared>, mut settings: Settings) -> Result
         let dir = settings.recording_directory(&state.features.dir)?;
         fs::create_dir_all(dir).map_err(|_| "无法创建录像目录，请检查路径和写入权限")?;
     }
-    let mut worker = state
-        .ai
-        .try_lock()
-        .map_err(|_| "AI 正在处理任务，请稍后保存设置")?;
     let mut old = state.features.settings.lock().map_err(|_| "设置不可用")?;
     settings.keep_saved_keys(&old);
     settings.recognition_service()?;
+    let reconfigure = settings.caption_pipeline_changed(&old);
+    let worker = if reconfigure {
+        Some(
+            state
+                .ai
+                .try_lock()
+                .map_err(|_| "AI 正在处理任务，请稍后保存设置")?,
+        )
+    } else {
+        None
+    };
     storage::save_value(&state.features.dir, "settings.json", &settings)?;
     let guide_changed = settings.epg_url != old.epg_url && !settings.epg_url.is_empty();
-    // Recording preferences must not restart ASR or cancel a translation.
-    old.record_captions = settings.record_captions;
-    old.recording_dir.clone_from(&settings.recording_dir);
-    let reconfigure = *old != settings;
+    let changed = *old != settings;
     *old = settings;
-    *worker = None;
     drop(old);
-    drop(worker);
+    if let Some(mut worker) = worker {
+        *worker = None;
+    }
     if guide_changed {
         let app = state.inner().clone();
         std::thread::spawn(move || {
@@ -385,6 +430,8 @@ pub fn save_settings(state: State<'_, Shared>, mut settings: Settings) -> Result
     if reconfigure {
         state.captions.revision.fetch_add(1, Ordering::Release);
         crate::captions::refresh(state.inner());
+    } else if changed {
+        crate::captions::restyle(state.inner());
     }
     Ok(())
 }

@@ -82,12 +82,10 @@ $('captions-toggle').onclick=()=>attempt(async()=>{
   await setCaptions(enable);
 });
 const settingFields=['epg_url','epg_timezone_minutes','replay_shift_minutes','logo_template','asr_endpoint','asr_model','asr_key','asr_language','ai_endpoint','ai_model','ai_key','translate_subtitles'];
-async function openSettings(){
-  const settings=await call('get_settings');
+function populateSettings(settings){
   for(const key of settingFields){const e=$('setting-'+key);if(e.type==='checkbox')e.checked=settings[key];else e.value=settings[key]??'';}
   for(const prefix of ['asr','ai'])$('setting-'+prefix+'_key').placeholder=settings[prefix+'_key_set']?'已保存；留空不更改':'未保存密钥';
-  $('settings-status').textContent='';showDialog('settings-dialog');$('settings-dialog').scrollTop=0;
-  return settings;
+  $('settings-status').textContent='';
 }
 $('settings-open').onclick=()=>attempt(openSettings);
 $('ai-settings').onclick=()=>attempt(async()=>{closeDialog('ai-dialog');await openSettings(true);});
@@ -126,9 +124,13 @@ function resetGuideSource(){
   resetGuideTime(null);
 }
 function showGuide(visible){
+  const button=$('guide-open');
+  button.classList.toggle('active',visible);
+  button.setAttribute('aria-pressed',String(visible));
+  button.setAttribute('aria-expanded',String(visible));
   if($('guide-panel').hidden===!visible)return;
   $('guide-panel').hidden=!visible;
-  $('guide-open').setAttribute('aria-expanded',String(visible));
+  if(!visible)++guideRequest;
   refreshViewport();
 }
 function selectGuideChannel(selected){
@@ -157,10 +159,14 @@ async function syncGuideCatalog(background=false){
   if(!$('guide-panel').hidden)await renderGuide(background&&previous===selected);
 }
 async function openGuide(selected=current,live=false){
+  showGuide(true);
+  await followGuide(selected,live);
+}
+async function followGuide(selected,live){
+  if($('guide-panel').hidden)return;
   const previous=$('guide-channel').value;
   selectGuideChannel(selected);
   if(live||previous!==$('guide-channel').value||!$('guide-date').value)resetGuideTime(selected,live);
-  showGuide(true);
   await renderGuide();
 }
 async function startFromGuide(id,result,readInterval){

@@ -21,9 +21,10 @@ use vvu3_core::{translation::isolated_that, AiRequest, SessionKey};
 #[derive(Clone, Default, Serialize)]
 pub struct CaptionView {
     pub enabled: bool,
-    // Translation-only cues have no visible original while waiting for a reply.
+    // Retain only the current cue for toggling the original back on. Never
+    // serialize hidden text to the WebView in translation-only mode.
     #[serde(skip)]
-    has_cue: bool,
+    cue: Option<DisplayCue>,
     pub preview: bool,
     pub original: String,
     pub translation: String,
@@ -35,6 +36,72 @@ pub struct CaptionView {
     pub sequence: u64,
     pub suggested_language: String,
     pub notice: u64,
+}
+#[derive(Clone)]
+struct DisplayCue {
+    original: String,
+    state: LineState,
+}
+#[derive(Clone)]
+enum LineState {
+    Preview,
+    Translating,
+    OriginalOnly(&'static str),
+    Ready,
+    Failed(String),
+    Unconfigured,
+}
+impl CaptionView {
+    fn present(&mut self, only: bool) {
+        let Some(cue) = &self.cue else { return };
+        self.preview = !only && matches!(cue.state, LineState::Preview);
+        if only {
+            self.original.clear();
+        } else {
+            self.original.clone_from(&cue.original);
+        }
+        self.status = match &cue.state {
+            LineState::Preview if only => "等待译文…",
+            LineState::Preview => "本机预览，等待完整语音…",
+            LineState::Translating if only => "正在翻译…",
+            LineState::Translating => "已显示原文，正在翻译…",
+            LineState::OriginalOnly(reason) if only => reason,
+            LineState::OriginalOnly(_) | LineState::Ready => "实时字幕已更新",
+            LineState::Unconfigured => "请配置文字翻译服务",
+            LineState::Failed(error) => error,
+        }
+        .into();
+    }
+}
+
+// Serialize redraws with tuning and new cues. Read the saved style under the
+// same lock order as draw(), including when a translation finishes mid-save.
+pub fn restyle(state: &Shared) {
+    let Ok(mut model) = state.model.lock() else {
+        return;
+    };
+    let Some(player) = model.player.as_mut() else {
+        return;
+    };
+    let Ok(style) = state.features.settings.lock() else {
+        return;
+    };
+    let Ok(mut view) = state.captions.view.lock() else {
+        return;
+    };
+    if view.cue.is_none() {
+        return;
+    }
+    let only = style.subtitle_order == "translation_only";
+    if only != view.original.is_empty() {
+        view.present(only);
+    }
+    if player
+        .styled_subtitle(&view.original, &view.translation, &style)
+        .is_err()
+    {
+        view.status = "字幕绘制失败，请检查字幕样式".into();
+    }
 }
 fn skipped(reason: &str) -> CaptionView {
     // Keep the user's subscription active: polls must not restart ASR, and a
@@ -593,51 +660,50 @@ impl Session {
         if (cue.native && position >= cue.end) || position - cue.end > 10.0 {
             return;
         }
+        let Ok(style) = self.state.features.settings.lock() else {
+            return;
+        };
         self.state.captions.update(self.token, |view| {
             // Never resurrect a native line, or replace a newer speech cue.
             if cue.id < view.sequence
                 || (cue.native
                     && translated.is_some()
-                    && (view.sequence != cue.id || !view.has_cue))
+                    && (view.sequence != cue.id || view.cue.is_none()))
             {
                 return;
             }
             let translation = translated.and_then(Result::ok).unwrap_or("");
-            let only = self.settings.subtitle_order == "translation_only";
-            let original = if only { "" } else { &cue.text };
-            if player
-                .styled_subtitle(original, translation, &self.settings)
-                .is_err()
-            {
-                view.status = "字幕绘制失败，请检查字幕样式".into();
+            let only = style.subtitle_order == "translation_only";
+            if preview && only {
                 return;
             }
-            view.preview = preview;
-            view.has_cue = true;
             view.sequence = cue.id;
             view.media_start = cue.start;
             view.media_end = cue.end;
-            view.original = original.into();
             view.translation = translation.into();
-            view.status = match translated {
-                _ if preview => "本机预览，等待完整语音…".into(),
-                Some(Err(e)) => format!("翻译未完成：{e}"),
-                None if only && self.skip.is_some() => "同语种已跳过翻译".into(),
-                None if only && !self.settings.translate_subtitles => {
-                    "只显示译文，请开启 AI 字幕翻译".into()
+            let state = match translated {
+                _ if preview => LineState::Preview,
+                Some(Err(e)) => LineState::Failed(format!("翻译未完成：{e}")),
+                Some(Ok(_)) => LineState::Ready,
+                None if self.skip.is_some() => LineState::OriginalOnly("同语种已跳过翻译"),
+                None if !self.settings.translate_subtitles => {
+                    LineState::OriginalOnly("只显示译文，请开启 AI 字幕翻译")
                 }
-                None if self.settings.translate_subtitles && !self.settings.translation_ready() => {
-                    "请配置文字翻译服务".into()
-                }
-                None if self.translate_cue(&cue.text) => if only {
-                    "正在翻译…"
-                } else {
-                    "已显示原文，正在翻译…"
-                }
-                .into(),
-                None if only => "等待译文…".into(),
-                _ => "实时字幕已更新".into(),
+                None if !self.settings.translation_ready() => LineState::Unconfigured,
+                None if self.translate_cue(&cue.text) => LineState::Translating,
+                None => LineState::OriginalOnly("等待译文…"),
             };
+            view.cue = Some(DisplayCue {
+                original: cue.text.clone(),
+                state,
+            });
+            view.present(only);
+            if player
+                .styled_subtitle(&view.original, translation, &style)
+                .is_err()
+            {
+                view.status = "字幕绘制失败，请检查字幕样式".into();
+            }
         });
     }
     fn accept(&self, cue: Cue, tx: &mut Lane<Cue>) {
@@ -663,7 +729,7 @@ impl Session {
             player.clear_subtitle();
         }
         self.state.captions.update(self.token, |v| {
-            v.has_cue = false;
+            v.cue = None;
             v.preview = false;
             v.media_start = None;
             v.original.clear();
@@ -764,9 +830,11 @@ impl Session {
                     player.subtitle_resized()
                 };
                 if resized {
-                    self.state.captions.update(self.token, |v| {
-                        let _ = player.styled_subtitle(&v.original, &v.translation, &self.settings);
-                    });
+                    if let Ok(style) = self.state.features.settings.lock() {
+                        self.state.captions.update(self.token, |v| {
+                            let _ = player.styled_subtitle(&v.original, &v.translation, &style);
+                        });
+                    }
                 }
                 let cached = if prefetch && !paused {
                     player.cache_time()
@@ -947,14 +1015,19 @@ impl Session {
             // language decision when a target language can suppress speech.
             let preview = sense
                 && !native
-                && self.settings.subtitle_order != "translation_only"
                 && self.settings.skip_target().is_none()
                 && !retry_at_clock
                 && asr.running.is_none()
                 && timeline.0.is_empty()
                 && tx.running.is_none()
                 && tx.next.is_none()
-                && preview_due(last, available, step, tried_preview);
+                && preview_due(last, available, step, tried_preview)
+                && self
+                    .state
+                    .features
+                    .settings
+                    .lock()
+                    .is_ok_and(|s| s.subtitle_order != "translation_only");
             if !native
                 && playing
                 && !busy
@@ -1414,6 +1487,30 @@ mod tests {
             r.observe(Some(&line("That is right.")), 2.1),
             Some("That is right.".into())
         );
+    }
+    #[test]
+    fn hidden_original_is_private_and_can_be_restored_without_a_new_cue() {
+        let mut view = CaptionView {
+            cue: Some(DisplayCue {
+                original: "pending words".into(),
+                state: LineState::Translating,
+            }),
+            sequence: 9,
+            ..Default::default()
+        };
+        view.present(true);
+        assert_eq!(view.status, "正在翻译…");
+        assert!(!serde_json::to_string(&view)
+            .unwrap()
+            .contains("pending words"));
+        view.present(false);
+        assert_eq!(view.original, "pending words");
+        assert_eq!(view.sequence, 9);
+        view.cue.as_mut().unwrap().state = LineState::Preview;
+        view.present(true);
+        assert!(view.original.is_empty() && !view.preview);
+        view.present(false);
+        assert!(view.preview);
     }
     #[test]
     fn stale_controller_cannot_change_new_view() {

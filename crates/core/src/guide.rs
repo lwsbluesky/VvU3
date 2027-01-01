@@ -26,6 +26,10 @@ pub struct Guide {
     pub programmes: BTreeMap<String, Vec<Programme>>,
     #[serde(default)]
     pub aliases: BTreeMap<String, Option<String>>,
+    // Also works for existing guide caches. Build only if stripping quality
+    // suffixes made two otherwise distinct XMLTV names ambiguous.
+    #[serde(skip)]
+    pub exact_names: std::sync::OnceLock<BTreeMap<String, Option<String>>>,
 }
 
 /// XMLTV's missing offset uses the configured feed timezone, never the host locale.
@@ -226,23 +230,26 @@ pub fn parse_xmltv(body: &[u8], default_offset: i32) -> Result<Guide, String> {
         rows.sort_by_key(|p| p.start);
         rows.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.title == b.title);
     }
-    for (id, c) in &guide.channels {
-        for name in std::iter::once(id).chain(c.names.iter()) {
-            let key = normalized_name(name);
-            guide
-                .aliases
-                .entry(key)
-                .and_modify(|value| {
-                    if value.as_ref() != Some(id) {
-                        *value = None;
-                    }
-                })
-                .or_insert(Some(id.clone()));
-        }
-    }
+    guide.aliases = guide.name_index(normalized_name);
     Ok(guide)
 }
 impl Guide {
+    fn name_index(&self, key_for: fn(&str) -> String) -> BTreeMap<String, Option<String>> {
+        let mut aliases = BTreeMap::<String, Option<String>>::new();
+        for (id, c) in &self.channels {
+            for name in std::iter::once(id).chain(c.names.iter()) {
+                aliases
+                    .entry(key_for(name))
+                    .and_modify(|value| {
+                        if value.as_ref() != Some(id) {
+                            *value = None;
+                        }
+                    })
+                    .or_insert(Some(id.clone()));
+            }
+        }
+        aliases
+    }
     pub fn key_for(&self, c: &Channel) -> Option<String> {
         if !c.epg_id.is_empty()
             && (self.programmes.contains_key(&c.epg_id) || self.channels.contains_key(&c.epg_id))
@@ -252,7 +259,15 @@ impl Guide {
         [&c.epg_id, &c.name]
             .into_iter()
             .filter(|n| !n.is_empty())
-            .find_map(|name| self.aliases.get(&normalized_name(name)).cloned().flatten())
+            .find_map(|name| match self.aliases.get(&normalized_name(name))? {
+                Some(id) => Some(id.clone()),
+                None => self
+                    .exact_names
+                    .get_or_init(|| self.name_index(str::to_owned))
+                    .get(name)
+                    .cloned()
+                    .flatten(),
+            })
     }
     pub fn rows_for(&self, c: &Channel) -> &[Programme] {
         self.key_for(c)
@@ -292,7 +307,7 @@ impl Route {
         let mut can_use_tvod = false;
         if automatic {
             let url = url::Url::parse(&self.url).ok()?;
-            if !matches!(url.scheme(), "http" | "https") || self.catchup_mode == "shift" {
+            if !matches!(url.scheme(), "http" | "https" | "rtsp") || self.catchup_mode == "shift" {
                 return None;
             }
             // Match a path segment only, not a hostname, query parameter or partial name.
@@ -459,8 +474,8 @@ fn expand_template(
             .to_string()
     };
     let parsed = url::Url::parse(&url).map_err(|_| "回看地址格式错误")?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("回看须使用 HTTP(S) 地址".into());
+    if !matches!(parsed.scheme(), "http" | "https" | "rtsp") {
+        return Err("回看须使用 HTTP(S) 或 RTSP 地址".into());
     }
     Ok(url)
 }
@@ -476,6 +491,25 @@ mod tests {
             timestamp("20261229110000 Z", 0).unwrap()
         );
         assert_eq!(g.channels["one"].icon, "https://a.test/logo.png");
+    }
+    #[test]
+    fn exact_xmltv_name_resolves_quality_collision_but_never_a_duplicate() {
+        let xml = r#"<tv>
+          <channel id="hd"><display-name>城市卫视</display-name><display-name>同名</display-name></channel>
+          <channel id="uhd"><display-name>城市卫视4K</display-name><display-name>城市卫视超高清</display-name><display-name>同名</display-name></channel>
+          <programme channel="hd" start="20261229190000 +0800" stop="20261229200000 +0800"><title>晚间新闻</title></programme>
+        </tv>"#;
+        let guide = parse_xmltv(xml.as_bytes(), 0).unwrap();
+        let mut c = crate::parse_playlist("城市卫视,rtsp://test.invalid/PLTV/1", "", "test")
+            .unwrap()
+            .remove(0);
+        assert_eq!(guide.rows_for(&c)[0].title, "晚间新闻");
+        c.name = "城市卫视超高清".into();
+        assert_eq!(guide.key_for(&c).as_deref(), Some("uhd"));
+        c.name = "同名".into();
+        assert!(guide.key_for(&c).is_none());
+        c.epg_id = "hd".into();
+        assert_eq!(guide.key_for(&c).as_deref(), Some("hd"));
     }
     #[test]
     fn replay_window_and_query() {
@@ -530,10 +564,42 @@ mod tests {
         assert!(r.replay_rule(0).is_none());
     }
     #[test]
+    fn rtsp_replay_keeps_the_live_route_and_its_encoded_query() {
+        let live = "rtsp://tv.invalid/PLTV/1/2/3/4_1.smil?zoneoffset=8&key=a%2Bb%3D";
+        let rows = crate::parse_playlist(&format!("#EXTM3U\n#EXTINF:-1,Test\n{live}"), "", "test")
+            .unwrap();
+        let route = &rows[0].routes[0];
+        let rule = route.replay_rule(7).unwrap();
+        let p = Programme {
+            start: 0,
+            end: 600,
+            title: String::new(),
+            description: String::new(),
+        };
+        let expected = format!("{live}&playseek=19700101080000-19700101081000");
+        assert_eq!(rule.url(&p, 600, 0, 480, false).unwrap(), expected);
+        assert_eq!(
+            rule.url(&p, 600, 0, 480, true).unwrap(),
+            expected.replace("/PLTV/", "/TVOD/")
+        );
+        assert_eq!(route.url, live);
+        assert!(route.replay_rule(0).is_none());
+        let explicit = Route {
+            catchup: "?start={utc}&length={duration}".into(),
+            catchup_days: 1,
+            ..route.clone()
+        };
+        assert_eq!(
+            replay_url(&explicit, &p, 600, 0, 480).unwrap(),
+            format!("{live}&start=0&length=600")
+        );
+    }
+    #[test]
     fn automatic_rule_is_limited_to_the_expected_paths_and_respects_opt_out() {
         for address in [
             "https://pltv.test/live?type=/PLTV/",
             "https://x.test/NotPLTV/live",
+            "rtsp://x.test/live?type=/PLTV/",
             "udp://x.test/PLTV/live",
         ] {
             assert!(Route {

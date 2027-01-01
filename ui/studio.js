@@ -232,7 +232,7 @@ async function selectPane(videoId){
   const c=(target.source===catalogSource&&channelIndex.get(target.id))||{id:target.id||null,name:target.name,routes:target.routes||1};
   showPlayingChannel(c,next?.route??0,next?.replay??null,target.source);
   renderPanes(extraPanes.map(p=>p===target?previous:p));
-  if(current)void attempt(()=>openGuide(current,!activeReplay));
+  if(current)void attempt(()=>followGuide(current,!activeReplay));
   await poll(true);
   return true;
 }
@@ -511,24 +511,30 @@ function subtitleStyleFields(prefix,label,color){
   return '<div class="subtitle-style-row"><label>'+label+'字体<input id="'+id+'font" list="subtitle-fonts" maxlength="100" placeholder="默认字体" autocomplete="off" spellcheck="false"></label>'+
     field(id+'size',label+'字号（12–72）','number',28)+field(id+'color',label+'颜色','color',color)+'</div>';
 }
-const appearance=document.createElement('section');appearance.innerHTML=[
- '<h3>字幕外观</h3>',
+const form=$('settings-form'),appearance=$('settings-style');
+appearance.innerHTML=[
+ '<div class="style-text">',
  selectField('setting-subtitle_order','字幕显示',[['below','译文在原文下面'],['above','译文在原文上面'],['translation_only','只显示译文']]),
  '<p class="muted" id="translation-only-hint" hidden>只显示译文时，请开启并配置 AI 字幕翻译。等待翻译、跳过或翻译失败时，画面不显示字幕。</p>',
  '<datalist id="subtitle-fonts"><option value="Microsoft YaHei">微软雅黑</option><option value="SimSun">宋体</option><option value="SimHei">黑体</option><option value="KaiTi">楷体</option><option value="FangSong">仿宋</option><option value="DengXian">等线</option><option>Arial</option><option>Segoe UI</option><option>Times New Roman</option><option>Consolas</option></datalist>',
  subtitleStyleFields('original_','原文','#ffffff'),subtitleStyleFields('','译文','#74e4cf'),
- '<p class="muted">可从列表选择字体，或输入电脑上已安装的字体名称。留空使用默认字体。</p>',
+ '<p class="muted">可选择字体或输入已安装的字体名称，留空使用默认字体。</p></div>',
+ '<div class="style-position">',
  '<div class="settings-grid">',
  selectField('setting-subtitle_align','水平对齐',[['center','居中'],['left','居左'],['right','居右']]),selectField('setting-subtitle_position','显示位置',[['bottom','从底部向上'],['center','固定居中'],['top','从顶部向下']]),
  field('setting-subtitle_height','字幕中心线（画面 %）','number',20),field('setting-subtitle_width','字幕宽度（画面 %）','number',90),'</div>',
  field('setting-subtitle_margin','上下安全边距（0–240）','number',30),
- '<p class="muted">高度和宽度可填 1–100。选“从底部向上”并填 40%，双语字幕就居中显示在距底边 40% 的线上。靠近边缘时自动避让，长字幕按宽度换行。</p>',
+ '<p class="muted">中心线和宽度可填 1–100。例如从底部向上 40%，字幕就显示在距底边 40% 的位置。</p></div>',
+ '<div class="style-sample"><h3>效果预览</h3>',
  '<div class="subtitle-preview" aria-label="字幕位置预览"><div id="preview-region"><span id="preview-original">Hello, VVU3!</span><span id="preview-translation">你好，VVU3！</span></div></div>',
- checkField('setting-record_captions','自动保存字幕原文与译文到本地'),'<p class="muted">本地记录使用当前 Windows 用户加密保护。可在“文字记录”中查看和导出；导出的 TXT 是普通文本。</p>',
- '<h3>外观与观看</h3>',selectField('setting-theme','界面外观',[['dark','纯深色'],['glass','深色毛玻璃'],['light','浅色毛玻璃']])
+ '</div>'
 ].join('');
-const form=$('settings-form');form.insertBefore(appearance,$('settings-save'));
-const providerLabel=document.createElement('label');providerLabel.innerHTML=selectField('setting-ai_provider','翻译服务',[['custom','自定义兼容服务'],['deepseek','DeepSeek'],['openai','OpenAI'],['siliconflow','硅基流动']]);form.insertBefore(providerLabel,$('setting-ai_endpoint').parentElement);
+$('settings-playback').insertAdjacentHTML('beforeend',[
+ '<h3>文字记录</h3>',
+ checkField('setting-record_captions','自动保存字幕原文与译文到本地'),'<p class="muted">本地记录使用当前 Windows 用户加密保护。可在“文字记录”中查看和导出；导出的 TXT 是普通文本。</p>',
+].join(''));
+$('settings-general').insertAdjacentHTML('afterbegin',selectField('setting-theme','界面外观',[['dark','纯深色'],['glass','深色毛玻璃'],['light','浅色毛玻璃']]));
+$('setting-ai_endpoint').parentElement.insertAdjacentHTML('beforebegin',selectField('setting-ai_provider','翻译服务',[['custom','自定义兼容服务'],['deepseek','DeepSeek'],['openai','OpenAI'],['siliconflow','硅基流动']]));
 const asrTest=document.createElement('button');asrTest.type='button';asrTest.className='outline full';asrTest.id='asr-test';asrTest.textContent='测试语音识别连接';$('recognition-options').after(asrTest);const aiTest=document.createElement('button');aiTest.type='button';aiTest.className='outline full';aiTest.textContent='测试翻译连接';aiTest.id='translation-test';$('setting-ai_key').parentElement.after(aiTest);
 for(const key of ['subtitle_height','subtitle_width'])Object.assign($('setting-'+key),{min:'1',max:'100',step:'1',required:true});
 const styleFields=['font','original_font','size','original_size','color','original_color','align','position','order','height','width','margin'];
@@ -559,22 +565,45 @@ function updateRecognitionOptions(){
 }
 $('setting-asr_mode').onchange=()=>{updateRecognitionOptions();asrTest.nextElementSibling.textContent='';};
 for(const key of ['asr_endpoint','asr_model'])$('setting-'+key).oninput=updateRecognitionOptions;
-const baseOpenSettings=openSettings;
-openSettings=async function(focusSpeech=false){
-  settingsView=await baseOpenSettings();
+const settingsNav=$('settings-nav');
+function selectSettingsPanel(id){
+  for(const button of settingsNav.children){
+    const panel=$(button.getAttribute('aria-controls'));
+    panel.hidden=panel.id!==id;
+    button.setAttribute('aria-pressed',String(!panel.hidden));
+  }
+  $('settings-content').scrollTop=0;
+}
+for(const button of settingsNav.children)button.onclick=()=>selectSettingsPanel(button.getAttribute('aria-controls'));
+form.addEventListener('invalid',e=>{
+  const panel=e.target.closest('fieldset');
+  if(panel?.hidden&&form.querySelector('input:invalid,select:invalid')?.closest('fieldset')===panel)selectSettingsPanel(panel.id);
+},true);
+$('view-subtitles').onclick=()=>attempt(()=>openSettings(false,true));
+async function openSettings(focusSpeech=false,styleOnly=false){
+  settingsView=await call('get_settings');
+  populateSettings(settingsView);
+  settingsNav.hidden=styleOnly;
+  for(const panel of form.querySelectorAll('fieldset'))panel.disabled=styleOnly&&panel!==appearance;
+  setText('settings-title',styleOnly?'字幕外观':'播放与字幕设置');
+  selectSettingsPanel(styleOnly?'settings-style':focusSpeech?'settings-speech':'settings-playback');
+  updateSubtitlePreview();
+  showDialog('settings-dialog');
+  $('settings-content').scrollTop=0;
+  if(styleOnly)return;
   recordingDirectory.placeholder=settingsView.default_recording_dir||'使用默认录像目录';
   recordingDirectory.title='默认录像目录 '+recordingDirectory.placeholder;
   $('news-help').textContent='';
   for(const [lang] of modelLanguages)$('model-'+lang).value=settingsView.language_models?.[lang]||'';
   for(const b of [asrTest,aiTest])b.nextElementSibling.textContent='';
-  applyTheme();updateSubtitlePreview();updateRecognitionOptions();updateTargetOptions();
+  applyTheme();updateRecognitionOptions();updateTargetOptions();
   if(focusSpeech){
     $('setting-asr_mode').focus({preventScroll:true});
     $('setting-asr_mode').scrollIntoView({block:'center'});
   }
   $('models-feedback').textContent='';
   await refreshModels();
-};
+}
 function collectSettings(){const settings={};for(const key of settingFields){const e=$('setting-'+key);settings[key]=e.type==='checkbox'?e.checked:e.type==='number'?Number(e.value):e.value.trim();}settings.language_models={};for(const [lang] of modelLanguages){const v=$('model-'+lang).value;if(v)settings.language_models[lang]=v;}return settings;}
 function applyTheme(){document.body.dataset.theme=settingsView?.theme||'dark';}
 function updateSubtitlePreview(){
@@ -607,7 +636,15 @@ form.onsubmit=async e=>{
   const b=$('settings-save');if(b.disabled)return;
   b.disabled=true;$('settings-status').textContent='正在保存…';
   try{
-    const settings=collectSettings(),logosChanged=settings.logo_template!==settingsView?.logo_template;
+    const styleOnly=settingsNav.hidden;
+    // A language switch or journal toggle may have occurred while the
+    // fullscreen editor was open. Merge only the appearance fields.
+    const settings=styleOnly?await call('get_settings'):collectSettings();
+    if(styleOnly)for(const key of styleFields){
+      const field=$('setting-subtitle_'+key);
+      settings['subtitle_'+key]=field.type==='number'?Number(field.value):field.value.trim();
+    }
+    const logosChanged=!styleOnly&&settings.logo_template!==settingsView?.logo_template;
     await call('save_settings',{settings});
     // Only the save itself gates dismissal. No re-reading models or rebuilding
     // the channel list when changing subtitle appearance or speech settings.
@@ -617,10 +654,12 @@ form.onsubmit=async e=>{
     const needsModel=settings.asr_mode==='offline'&&!modelEntries.some(m=>m.id===model&&m.ready);
     const needsService=settings.asr_mode==='online'&&(!settings.asr_endpoint||!settings.asr_model);
     const needsTranslation=settings.subtitle_order==='translation_only'&&(!settings.translate_subtitles||!settings.ai_endpoint||!settings.ai_model);
-    const notice=needsTranslation?'设置已保存。只显示译文时，请开启并配置 AI 字幕翻译。'
+    const notice=styleOnly?'字幕外观已保存'
+      :needsTranslation?'设置已保存。只显示译文时，请开启并配置 AI 字幕翻译。'
       :needsModel?'设置已保存。原生字幕可直接使用；语音识别需要下载所选本机模型。'
       :needsService?'设置已保存。原生字幕可直接使用；语音识别需要配置识别服务。':'设置已保存';
     $('settings-status').textContent=notice;closeDialog('settings-dialog');message(notice);
+    if(lastStatus?.captions?.enabled)void poll(true);
     if(logosChanged){clearLogoImages();void attempt(loadCatalog);}
   }catch(e){
     $('settings-status').textContent=errorText(e);
@@ -700,7 +739,7 @@ document.addEventListener('DOMContentLoaded',()=>{
 });
 setInterval(()=>{
   if(extraPanes.length)void attempt(refreshMulti);
-  if($('settings-dialog').open&&modelEntries.some(m=>m.downloading))void attempt(refreshModels);
+  if($('settings-dialog').open&&!settingsNav.hidden&&modelEntries.some(m=>m.downloading))void attempt(refreshModels);
 },2500);
 
 const sourcePicker=document.querySelector('.source-picker');document.querySelector('.top-actions').prepend(sourcePicker);

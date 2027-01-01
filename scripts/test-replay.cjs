@@ -9,9 +9,10 @@ const vm=require('node:vm');
 function rig(options={}){
   const calls=[],elements=new Map();
   const element=()=>({children:[],dataset:{},value:'',scrollTop:0,clientHeight:0,
+    classList:{toggle(name,on){this[name]=on;}},
     append(...nodes){this.children.push(...nodes);},
     replaceChildren(...nodes){this.children=nodes;},
-    setAttribute(){},querySelector(){return null;},showModal(){this.open=true;},close(){this.open=false;}
+    setAttribute(key,value){this[key]=value;},querySelector(){return null;},showModal(){this.open=true;},close(){this.open=false;}
   });
   const get=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id);};
   const now=Math.floor(Date.now()/1000);
@@ -96,14 +97,36 @@ test('missing guide supports manual playback; future input stays in the side pan
   assert.equal(ctx.guideTime(request.start),'20:15');
 });
 
-test('selecting another live channel opens the side panel and keeps playback independent',async()=>{
+test('guide toggle and close button stay in sync, tuning never reopens a collapsed guide',async()=>{
+  const {ctx,get,calls}=rig();
+  const button=get('guide-open');
+  function selected(on){
+    assert.equal(get('guide-panel').hidden,!on);
+    assert.equal(button.classList.active,on);
+    assert.equal(button['aria-pressed'],String(on));
+    assert.equal(button['aria-expanded'],String(on));
+  }
+  await ctx.openGuide();
+  selected(true);
+  get('guide-close').onclick();
+  selected(false);
+  await vm.runInContext("channels.push({id:'second',name:'第二台',group:'新闻',routes:1});play(channels[1]);",ctx);
+  selected(false);
+  assert.ok(!calls.some(call=>call.command==='get_guide'&&call.id==='second'));
+  await button.onclick();
+  selected(true);
+  assert.equal(get('guide-channel').value,'second');
+  button.onclick();
+  selected(false);
+  await ctx.openGuide('test');
+  selected(true);
+  assert.equal(get('guide-channel').value,'test');
+});
+
+test('an expanded guide follows a live tune after the playback request',async()=>{
   const {ctx,get,calls}=rig();
   await ctx.openGuide();
-  get('guide-close').onclick();
-  assert.equal(get('guide-panel').hidden,true);
   await vm.runInContext("channels.push({id:'second',name:'第二台',group:'新闻',routes:1});play(channels[1]);",ctx);
-  assert.equal(get('guide-panel').hidden,false);
-  assert.equal(get('guide-channel').value,'second');
   assert.ok(calls.some(call=>call.command==='get_guide'&&call.id==='second'));
   const tuned=calls.findIndex(call=>call.command==='tune'&&call.id==='second');
   const guide=calls.findIndex(call=>call.command==='get_guide'&&call.id==='second');

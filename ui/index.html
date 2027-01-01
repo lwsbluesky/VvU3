@@ -4,7 +4,7 @@
 <body class="booting" data-theme="dark">
   <header class="topbar">
     <div class="brand"><img src="icon.png" alt=""><div>VV<span>U3</span></div></div>
-    <nav aria-label="主导航"><button class="tab active" id="live-tab">频道列表</button><button class="tab" id="guide-open" aria-controls="guide-panel" aria-expanded="true">节目单 / 回看</button><button class="tab" id="ai-open">字幕设置</button></nav>
+    <nav aria-label="主导航"><button class="tab active" id="live-tab">频道列表</button><button class="tab active" id="guide-open" aria-controls="guide-panel" aria-expanded="true" aria-pressed="true">节目单 / 回看</button><button class="tab" id="ai-open">字幕设置</button></nav>
     <div class="top-actions"><time id="clock" aria-label="当前时间"></time><button class="outline" id="settings-open">设置</button><button class="outline" id="diagnostics-open">诊断</button><button class="primary" id="import-open">＋ 添加直播源 ▾</button></div>
   </header>
   <div class="workspace">
@@ -42,25 +42,63 @@
   <dialog id="import-dialog"><div class="dialog-title"><div><span class="eyebrow">YOUR CHANNELS</span><h2>把频道带进来</h2></div><button data-close="import-dialog" aria-label="关闭">×</button></div><p class="muted">导入会替换当前频道库，并保留能够匹配的收藏。现有配置自动备份。</p><label>订阅地址<input id="source-url" placeholder="https://example.com/channels.m3u" autocomplete="off"></label><button id="import-url" class="primary full">获取订阅</button><div class="or">或粘贴 M3U / 名称,地址 / 单条流地址</div><textarea id="playlist-text" rows="6" placeholder="#EXTM3U&#10;#EXTINF:-1,我的频道&#10;https://example.com/live.m3u8"></textarea><div class="dialog-footer"><button id="import-file" class="outline">选择列表文件</button><button id="import-text" class="primary">导入文本</button></div><p id="import-result" class="feedback" role="status"></p></dialog>
   <dialog id="diagnostics-dialog"><div class="dialog-title"><div><span class="eyebrow">PLAYBACK HEALTH</span><h2>播放诊断</h2></div><button data-close="diagnostics-dialog" aria-label="关闭">×</button></div><p class="muted">以下为当前内核的实际状态。未开始播放时，部分信息为空。</p><dl id="diagnostics"></dl><p class="muted">实时字幕读取当前播放缓存，识别速度取决于服务响应。多屏 DPI、HDR、连续断流恢复仍待验收。诊断不展示频道地址或凭据。</p></dialog>
   <dialog id="ai-dialog"><div class="dialog-title"><div><span class="eyebrow">INDEPENDENT ENGINE</span><h2>AI 字幕与翻译</h2></div><button data-close="ai-dialog" aria-label="关闭">×</button></div><p class="muted">优先使用节目自带的文字字幕，没有可用字幕时再识别语音。默认使用本机 Whisper，DeepSeek 仅接收需要翻译的文字。实时翻译可带上同一频道的上一句原文和译文，帮助理解上下文。选择其他在线识别服务会上传短音频，在线服务可能收费。</p><button id="ai-settings" class="outline full">设置识别与翻译服务</button><label class="switch-row">启用单独文本翻译（不影响实时字幕）<input id="ai-enabled" type="checkbox"></label><p id="caption-detail" class="feedback" role="status">尚未开启实时字幕</p><textarea id="ai-text" rows="4" maxlength="10000" placeholder="也可以粘贴文本单独翻译"></textarea><button id="translate" class="primary full">中英互译</button><p id="ai-result" class="feedback" role="status"></p></dialog>
-  <dialog id="settings-dialog"><div class="dialog-title"><div><span class="eyebrow">PREFERENCES</span><h2>播放与字幕设置</h2></div><button data-close="settings-dialog" aria-label="关闭">×</button></div><button type="button" class="outline full" id="settings-sources">订阅源管理</button><form id="settings-form"><h3>节目单与台标</h3><label>XMLTV / XML.GZ 地址<input id="setting-epg_url" placeholder="https://…/epg.xml.gz"></label><div class="settings-grid"><label>无时区节目时间的偏移（分钟）<input id="setting-epg_timezone_minutes" type="number" min="-840" max="840" value="480"></label><label>回看时间修正（分钟）<input id="setting-replay_shift_minutes" type="number" min="-1440" max="1440" value="0"></label></div><label>缺少台标时的地址模板（可选）<input id="setting-logo_template" placeholder="https://你的台标库/{name}.png"></label><p class="muted">优先使用订阅内的 tvg-logo，其次使用 XMLTV 频道图标。没有图片时保留文字标识，不伪造官方台标。</p>
-    <h3>节目录制</h3>
-    <label for="setting-recording_dir">录制路径</label>
-    <div class="recording-directory">
-      <input id="setting-recording_dir" type="text" placeholder="使用默认录像目录" autocomplete="off" spellcheck="false">
-      <button type="button" class="outline" id="recording-browse">选择文件夹</button>
-      <button type="button" class="outline" id="recording-reset">恢复默认</button>
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
+    <div class="dialog-title">
+      <h2 id="settings-title">播放与字幕设置</h2>
+      <button data-close="settings-dialog" aria-label="关闭" title="关闭，不保存更改 (Esc)">×</button>
     </div>
-    <p class="muted">留空使用默认录像目录。保存后从下次录制起生效，可在窗口底部点击“录像目录”查看。</p>
-    <h3>实时字幕 · 语音识别</h3>
-    <label>没有原生字幕时<select id="setting-asr_mode" aria-describedby="asr-hint">
-      <option value="offline">本机流式识别 · Whisper / SenseVoice</option>
-      <option value="online">在线 Whisper 兼容服务 · 上传短音频</option>
-    </select></label>
-    <p class="feedback" id="asr-hint" role="status"></p>
-    <div id="whisper-connection"><label>完整识别接口地址<input id="setting-asr_endpoint" placeholder="https://你的服务/v1/audio/transcriptions"></label><label>识别模型<input id="setting-asr_model" placeholder="whisper-1"></label><label>识别密钥（留空保留已保存值）<input id="setting-asr_key" type="password" autocomplete="new-password"></label></div>
-    <label>原声语言（英语填 en，中文填 zh；留空自动识别）<input id="setting-asr_language" placeholder="zh / en / ja …" maxlength="12"></label>
-    <div id="recognition-options"></div>
-    <h3>双语字幕翻译</h3><label class="switch-row">AI 字幕翻译 · 播放时自动开启<input id="setting-translate_subtitles" type="checkbox" checked></label><p class="muted">配置翻译服务后，允许字幕的频道会自动启用实时字幕。手动关闭仅对本次播放生效。无需勾选记录；在线识别会发送音频，翻译仅发送文字，服务商可能计费。</p><label>完整翻译接口地址<input id="setting-ai_endpoint" placeholder="https://你的服务/v1/chat/completions"></label><label>翻译模型<input id="setting-ai_model"></label><label>翻译密钥（留空保留已保存值）<input id="setting-ai_key" type="password" autocomplete="new-password"></label><p class="muted">密钥由当前 Windows 用户加密保存。保存后，正在播放的字幕会自动应用新设置。</p><button id="settings-save" type="submit" class="primary full">保存并关闭</button><p id="settings-status" class="feedback" role="status"></p></form></dialog>
+    <nav id="settings-nav" aria-label="设置分类">
+      <button aria-controls="settings-playback">播放与录制</button>
+      <button aria-controls="settings-style">字幕外观</button>
+      <button aria-controls="settings-speech">语音识别</button>
+      <button aria-controls="settings-translation">字幕翻译</button>
+    </nav>
+    <form id="settings-form">
+      <div id="settings-content">
+        <fieldset id="settings-playback" aria-label="播放与录制">
+          <div class="settings-grid" id="settings-general">
+            <button type="button" class="outline" id="settings-sources">订阅源管理</button>
+          </div>
+          <h3>节目单与台标</h3>
+          <label>XMLTV / XML.GZ 地址<input id="setting-epg_url" placeholder="https://…/epg.xml.gz"></label>
+          <div class="settings-grid"><label>无时区节目时间的偏移（分钟）<input id="setting-epg_timezone_minutes" type="number" min="-840" max="840" value="480"></label><label>回看时间修正（分钟）<input id="setting-replay_shift_minutes" type="number" min="-1440" max="1440" value="0"></label></div>
+          <label>缺少台标时的地址模板（可选）<input id="setting-logo_template" placeholder="https://你的台标库/{name}.png"></label>
+          <p class="muted">优先使用订阅内的 tvg-logo，其次使用 XMLTV 频道图标。没有图片时保留文字标识，不伪造官方台标。</p>
+          <h3>节目录制</h3>
+          <label for="setting-recording_dir">录制路径</label>
+          <div class="recording-directory">
+            <input id="setting-recording_dir" type="text" placeholder="使用默认录像目录" autocomplete="off" spellcheck="false">
+            <button type="button" class="outline" id="recording-browse">选择文件夹</button>
+            <button type="button" class="outline" id="recording-reset">恢复默认</button>
+          </div>
+          <p class="muted">留空使用默认录像目录。保存后从下次录制起生效，可在窗口底部点击“录像目录”查看。</p>
+        </fieldset>
+        <fieldset id="settings-style" aria-label="字幕外观" hidden></fieldset>
+        <fieldset id="settings-speech" aria-label="语音识别" hidden>
+          <label>没有原生字幕时<select id="setting-asr_mode" aria-describedby="asr-hint">
+            <option value="offline">本机流式识别 · Whisper / SenseVoice</option>
+            <option value="online">在线 Whisper 兼容服务 · 上传短音频</option>
+          </select></label>
+          <p class="feedback" id="asr-hint" role="status"></p>
+          <div id="whisper-connection"><label>完整识别接口地址<input id="setting-asr_endpoint" placeholder="https://你的服务/v1/audio/transcriptions"></label><label>识别模型<input id="setting-asr_model" placeholder="whisper-1"></label><label>识别密钥（留空保留已保存值）<input id="setting-asr_key" type="password" autocomplete="new-password"></label></div>
+          <label>原声语言（英语填 en，中文填 zh；留空自动识别）<input id="setting-asr_language" placeholder="zh / en / ja …" maxlength="12"></label>
+          <div id="recognition-options"></div>
+        </fieldset>
+        <fieldset id="settings-translation" aria-label="字幕翻译" hidden>
+          <label class="switch-row">AI 字幕翻译 · 播放时自动开启<input id="setting-translate_subtitles" type="checkbox" checked></label>
+          <p class="muted">配置翻译服务后，允许字幕的频道会自动启用实时字幕。手动关闭仅对本次播放生效。无需勾选记录；在线识别会发送音频，翻译仅发送文字，服务商可能计费。</p>
+          <label>完整翻译接口地址<input id="setting-ai_endpoint" placeholder="https://你的服务/v1/chat/completions"></label>
+          <label>翻译模型<input id="setting-ai_model"></label>
+          <label>翻译密钥（留空保留已保存值）<input id="setting-ai_key" type="password" autocomplete="new-password"></label>
+          <p class="muted">密钥由当前 Windows 用户加密保存。保存后，正在播放的字幕会自动应用新设置。</p>
+        </fieldset>
+      </div>
+      <div class="settings-actions">
+        <p id="settings-status" class="feedback" role="status"></p>
+        <button id="settings-save" type="submit" class="primary">保存并关闭</button>
+      </div>
+    </form>
+  </dialog>
 <button id="view-close" type="button" title="关闭播放器" aria-label="关闭播放器" hidden>
   <svg width="16" height="16" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m4 4 12 12M16 4 4 16"/></svg>关闭
 </button>
@@ -71,6 +109,7 @@
 </button>
 <button id="view-mute" class="sound-toggle" title="静音 (M)" aria-label="静音" aria-pressed="false" aria-keyshortcuts="M"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-4v14l-5-4H3z"/><path class="sound-waves" d="M15.5 9a4.5 4.5 0 0 1 0 6M18.5 6a8.5 8.5 0 0 1 0 12"/><path class="sound-cross" d="m16 9 6 6m0-6-6 6"/></svg></button><input id="view-volume" type="range" min="0" max="100" value="70" aria-label="全屏音量"></div>
   <button id="view-record" class="capture" aria-label="开始录制" aria-pressed="false" aria-keyshortcuts="R" title="录制当前画面和原声 (R)" disabled>录制</button>
+  <button id="view-subtitles" aria-haspopup="dialog" aria-controls="settings-dialog" title="调整字幕外观">字幕设置</button>
   <button id="view-channels" aria-controls="channel-sidebar" aria-expanded="false"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h.5M4 12h.5M4 18h.5M9 6h11M9 12h11M9 18h11"/></svg>频道列表</button>
   <button id="view-multi-exit" hidden>退出多路播放</button><button id="view-return" hidden>返回直播</button><button id="view-floating" title="将画面缩小并保持在最前面">小窗置顶</button><button id="view-pin" aria-pressed="false" title="总在最前面">置顶</button><button id="exit-cinema" title="Esc">回到正常模式</button>
 </div>
