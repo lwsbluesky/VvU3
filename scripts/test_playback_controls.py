@@ -13,19 +13,23 @@ def exercise(page, srv):
     extras = lambda: cmd('multi_status')
 
     def click(selector):
-        point = js('''s=>{
-          const el=document.querySelector(s),r=el.getBoundingClientRect();
-          const x=r.left+r.width/2,y=r.top+r.height/2;
-          if(!r.width||!r.height||!el.contains(document.elementFromPoint(x,y)))throw Error('obstructed '+s);
-          return [x,y,devicePixelRatio];
-        }''', selector)
-        x, y, scale = point
-        x0, y0 = client(main)[:2]
-        for host in hosts():
-            left, top, right, bottom = bounds(host)
+        # After Esc the WebView and the native windows resize asynchronously.
+        # Recalculate the hit point and every host's bounds on each attempt.
+        def exposed():
+            x, y, scale = js('''s=>{
+              const el=document.querySelector(s),r=el.getBoundingClientRect();
+              const x=r.left+r.width/2,y=r.top+r.height/2;
+              if(!r.width||!r.height||!el.contains(document.elementFromPoint(x,y)))throw Error('obstructed '+s);
+              return [x,y,devicePixelRatio];
+            }''', selector)
+            x0, y0 = client(main)[:2]
             px, py = x0+round(x*scale), y0+round(y*scale)
-            if left <= px < right and top <= py < bottom:
-                until('native video blocks '+selector, lambda: not video_covers(host, px-left, py-top))
+            for host in hosts():
+                left, top, right, bottom = bounds(host)
+                if left <= px < right and top <= py < bottom and video_covers(host, px-left, py-top):
+                    return None
+            return x, y
+        x, y = until('native video blocks '+selector, exposed)
         for kind in ['mousePressed', 'mouseReleased']:
             page.send('Input.dispatchMouseEvent', type=kind, button='left', x=x, y=y, clickCount=1)
 
@@ -60,8 +64,14 @@ def exercise(page, srv):
 
     def drawer():
         js('revealViewControls()');click('#view-channels')
-        until('channel list did not move native video aside', lambda: js('''channelsOpen && $('channel-sidebar').offsetWidth>0 && $('view-channels').getAttribute('aria-expanded')==='true' ''') and
-              bounds(hosts()[0])[0]>=client(main)[0]+js("Math.floor($('channel-sidebar').getBoundingClientRect().right*devicePixelRatio)"))
+        def placed():
+            if not js('''channelsOpen && $('channel-sidebar').offsetWidth>0 && $('view-channels').getAttribute('aria-expanded')==='true' '''):
+                return False
+            left, top, right, bottom = client(main)
+            sidebar = js("Math.floor($('channel-sidebar').getBoundingClientRect().right*devicePixelRatio)")
+            video = bounds(hosts()[0])
+            return video[0] >= left + sidebar and video[1:] == (top, right, bottom)
+        until('channel list did not move native video aside', placed)
 
     until('startup', lambda: js("!isLoading && performance.getEntriesByName('catalog-ready').length"))
     assert cmd('import_text', text='\n'.join(f'Fixture {i},{srv.base}/channel{i}.m3u8' for i in range(1,7)))==6
@@ -76,7 +86,12 @@ def exercise(page, srv):
     click('#mute');audio(False,44)
     print('PASS startup mute, icon states, keyboard, slider unmute and zero restore')
     click('#fullscreen')
-    until('fullscreen', lambda: js('cinema && !windowBusy && !viewControls.hidden') and bounds(hosts()[0])==client(main))
+    try:
+        until('fullscreen', lambda: js('cinema && !windowBusy && !viewControls.hidden') and bounds(hosts()[0])==client(main))
+    except AssertionError:
+        print('Fullscreen client, videos, CSS viewport and scale:', client(main),
+              [bounds(h) for h in hosts()], js('[innerWidth, innerHeight, devicePixelRatio, primarySlot.getBoundingClientRect().toJSON()]'))
+        raise
     assert js("$('view-favorite').getAttribute('aria-pressed')==='false' && Math.abs($('view-favorite').getBoundingClientRect().right-$('view-mute').getBoundingClientRect().left)<9 && innerWidth-$('view-close').getBoundingClientRect().right<24 && $('view-close').getBoundingClientRect().right<=innerWidth && $('view-close').getBoundingClientRect().top<24 && !$('view-close').hidden")
     click('#view-favorite')
     until('fullscreen favourite not saved', lambda: js("$('view-favorite').getAttribute('aria-pressed')==='true' && channels[0].favorite && !!document.querySelector('.channel-row .star.on')") and cmd('get_catalog')['channels'][0]['favorite'])

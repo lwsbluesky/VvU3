@@ -31,6 +31,15 @@ pub struct Rect {
     pub width: i32,
     pub height: i32,
 }
+impl Rect {
+    // WebView2 rounds viewport dimensions to CSS pixels. At 150% scaling,
+    // 2134 x 1334 CSS pixels can describe a 3200 x 2000 client area.
+    // Keep the sidebar offset and use native pixels for the far edges.
+    fn fit_client(&mut self, width: u32, height: u32) {
+        self.width = (width as i32).saturating_sub(self.x).max(1);
+        self.height = (height as i32).saturating_sub(self.y).max(1);
+    }
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
@@ -273,9 +282,10 @@ pub fn multi_status(state: State<'_, Shared>) -> Result<Vec<View>, String> {
 pub fn layout_videos(
     window: tauri::Window,
     state: State<'_, Shared>,
-    rects: Vec<Rect>,
+    mut rects: Vec<Rect>,
     visible: bool,
     show_main: Option<bool>,
+    fit_client: Option<bool>,
     generation: Option<u64>,
     overlay: Option<Rect>,
     notice: Option<Rect>,
@@ -304,7 +314,12 @@ pub fn layout_videos(
         )
     };
     let overlays = [overlay, notice, close_button];
-    if let Some(r) = rects.first() {
+    if let Some(r) = rects.first_mut() {
+        if fit_client.unwrap_or(false) {
+            if let Ok(size) = window.inner_size() {
+                r.fit_client(size.width, size.height);
+            }
+        }
         place(
             main,
             r,
@@ -437,4 +452,24 @@ pub fn view_pointer(window: tauri::WebviewWindow) -> Option<[i32; 2]> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rect;
+
+    #[test]
+    fn cinema_uses_physical_client_edges_with_and_without_sidebar() {
+        for (x, edge) in [(0, 3201), (600, 3199)] {
+            let mut video = Rect {
+                x,
+                y: 0,
+                width: edge - x,
+                height: 2001,
+            };
+            video.fit_client(3200, 2000);
+            assert_eq!((video.x, video.y), (x, 0));
+            assert_eq!((video.width, video.height), (3200 - x, 2000));
+        }
+    }
 }

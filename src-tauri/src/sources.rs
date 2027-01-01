@@ -893,7 +893,7 @@ pub fn redirected_hls(route: &Route) -> Option<RedirectedHls> {
         return None;
     }
     let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
-    crate::player::media_proxy(url.as_str(), &matcher)?;
+    crate::player::media_proxy(&url, &matcher)?;
     // One short budget for the entire optional redirect hint, not the media open.
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
@@ -912,7 +912,7 @@ pub fn redirected_hls(route: &Route) -> Option<RedirectedHls> {
     if base == url || !base.username().is_empty() || base.password().is_some() {
         return None;
     }
-    crate::player::media_proxy(base.as_str(), &matcher)?;
+    crate::player::media_proxy(&base, &matcher)?;
     let mut text = String::new();
     const LIMIT: u64 = 128 * 1024;
     response.take(LIMIT + 1).read_to_string(&mut text).ok()?;

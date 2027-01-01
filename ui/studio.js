@@ -115,7 +115,7 @@ function layoutStudio(){
   const overlay=viewControls.hidden?null:rect(viewControls);
   const closeButton=close.hidden?null:rect(close);
   const notice=$('programme-notices').hidden?null:rect($('programme-notices'));
-  const layout={generation:session.generation,rects,visible,showMain,overlay,notice,closeButton};
+  const layout={generation:session.generation,rects,visible,showMain,fitClient:cinema,overlay,notice,closeButton};
   const key=JSON.stringify(layout);
   if(key===lastVideoLayout)return;
   lastVideoLayout=key;

@@ -61,7 +61,13 @@ def app(folder, *, env_overrides=None):
             try:browser.close()
             except Exception:pass
         if proc.poll() is None:proc.terminate()
-        proc.wait(timeout=6)
+        # TerminateProcess is asynchronous. Wait for Windows to release the
+        # fixture before a restart reuses its profile, even under build load.
+        try:
+            proc.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            print('Waiting for Windows to finish terminating the test player', flush=True)
+            proc.wait(timeout=14)
         time.sleep(.8)
 @contextmanager
 def portable(*, playback_only=False):

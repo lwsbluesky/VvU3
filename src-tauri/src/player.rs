@@ -134,8 +134,8 @@ fn live_budget_mib() -> u64 {
     512
 }
 
-// Limit analysed media time per live file. Keep normal network buffering and
-// track discovery: captions may need metadata long after the first frame.
+// mpv takes seconds here and converts to AV_TIME_BASE internally. Only
+// shorten the first attempt, never the original URL after a variant failed.
 const LIVE_PROBE: &str = "demuxer-lavf-analyzeduration=0.25";
 
 pub enum HlsKind {
@@ -156,6 +156,7 @@ const PREROLL_LIMIT: Duration = Duration::from_secs(22);
 enum OpenMode {
     Regular,
     Live,
+    LiveOriginal,
     LiveRetry,
 }
 enum PendingStart {
@@ -273,14 +274,10 @@ pub struct Playback {
 // Use the same proxy rules as the playlist downloader. Do not expose proxy
 // credentials to libmpv or send local files / LAN TV traffic to an HTTP proxy.
 pub(crate) fn media_proxy(
-    address: &str,
+    url: &reqwest::Url,
     matcher: &hyper_util::client::proxy::matcher::Matcher,
 ) -> Option<String> {
-    let url = reqwest::Url::parse(address).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    if local_host(&url) {
+    if !matches!(url.scheme(), "http" | "https") || local_host(url) {
         return None;
     }
     // Match by origin only, not the path or signed query string.
@@ -294,8 +291,13 @@ pub(crate) fn media_proxy(
 }
 
 fn local_host(url: &reqwest::Url) -> bool {
-    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
-    match host.parse::<std::net::IpAddr>() {
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .trim_matches(['[', ']']);
+    // IPv4-mapped IPv6 addresses use the same LAN exclusions as plain IPv4.
+    match host.parse::<std::net::IpAddr>().map(|ip| ip.to_canonical()) {
         Ok(std::net::IpAddr::V4(ip)) => {
             ip.is_loopback()
                 || ip.is_private()
@@ -607,10 +609,12 @@ impl Player {
         let local = http.as_ref().is_some_and(local_host);
         let direct = local && inherited_proxy();
         let compat = mode == OpenMode::LiveRetry || direct;
-        let proxy = media_proxy(
-            address,
-            &hyper_util::client::proxy::matcher::Matcher::from_system(),
-        );
+        let proxy = http.as_ref().filter(|_| !local).and_then(|url| {
+            media_proxy(
+                url,
+                &hyper_util::client::proxy::matcher::Matcher::from_system(),
+            )
+        });
         // libmpv opens the root URL; libavformat opens HLS variants and segments.
         // Reset both when changing channels, including a switch to a local file.
         self.set("curl-enabled", if compat { "no" } else { "yes" })?;
@@ -665,7 +669,7 @@ impl Player {
                 .command(&["loadfile", &hls.url, "replace", "-1", &start])
                 .is_err()
             {
-                return self.load_resolved(route, None);
+                return self.open(route, None, OpenMode::LiveOriginal);
             }
             self.startup_fallback = Some(PendingStart::Hls {
                 original: route.clone(),
@@ -675,14 +679,20 @@ impl Player {
         } else if live {
             // Bound startup analysis, not read-ahead, keyframe wait or network
             // timeout. Keep libavformat track discovery for audio and subtitles.
-            let fast_live = !compat
+            let fast_live = mode == OpenMode::Live
+                && !compat
                 && http.as_ref().is_some_and(|url| {
                     let path = url.path().to_ascii_lowercase();
                     path.ends_with(".m3u8") || path.ends_with(".ts")
                 });
             if fast_live {
                 let start = format!("{cache},{LIVE_PROBE}");
-                self.command(&["loadfile", &route.url, "replace", "-1", &start])?;
+                if self
+                    .command(&["loadfile", &route.url, "replace", "-1", &start])
+                    .is_err()
+                {
+                    self.command(&["loadfile", &route.url, "replace", "-1", &cache])?;
+                }
             } else {
                 self.command(&["loadfile", &route.url, "replace", "-1", &cache])?;
             }
@@ -1016,7 +1026,7 @@ impl Player {
                 };
                 match retry {
                     Some(hls) => self.load_resolved(&original, Some(hls)),
-                    None => self.load_resolved(&original, None),
+                    None => self.open(&original, None, OpenMode::LiveOriginal),
                 }
             }
         };
@@ -1257,6 +1267,7 @@ mod network_tests {
     fn failed_variant_retries_original_once_and_stop_cancels_retry() {
         use super::{Player, RedirectedHls, Route};
         use std::{
+            net::TcpListener,
             path::Path,
             time::{Duration, Instant},
         };
@@ -1293,6 +1304,41 @@ mod network_tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(player.startup_fallback.is_none());
+        assert_eq!(player.property("demuxer-lavf-probe-info"), "auto");
+        player.control("stop", 0.0).unwrap();
+
+        // A local WAV wouldn't exercise the .m3u8 fast path. Hold the HTTP
+        // request open and inspect the original's actual per-file options.
+        let sink = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sink.set_nonblocking(true).unwrap();
+        let live = Route {
+            url: format!(
+                "http://{}/original.m3u8?quality=hd",
+                sink.local_addr().unwrap()
+            ),
+            ..Default::default()
+        };
+        let default_probe = player.property("demuxer-lavf-analyzeduration");
+        assert!(!default_probe.is_empty());
+        player.load_resolved(&live, Some(missing())).unwrap();
+        let start = Instant::now();
+        let _connection = loop {
+            assert_ne!(player.status().phase, "failed");
+            match sink.accept() {
+                Ok((connection, _)) => break connection,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "no original request"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(
+            player.property("demuxer-lavf-analyzeduration"),
+            default_probe
+        );
         assert_eq!(player.property("demuxer-lavf-probe-info"), "auto");
         player.control("stop", 0.0).unwrap();
         player.load_resolved(&original, Some(missing())).unwrap();
@@ -1523,19 +1569,24 @@ mod network_tests {
             .no("direct.test")
             .build();
         assert_eq!(
-            media_proxy("https://tv.test/live.m3u8?x=1", &m).as_deref(),
+            media_proxy(&"https://tv.test/live.m3u8?x=1".parse().unwrap(), &m).as_deref(),
             Some("http://127.0.0.1:9876")
         );
         for url in [
             "http://tv.test/live",
             "https://127.0.0.1/test",
             "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:c0a8:102]/live.m3u8",
+            "https://iptv.local./live.ts",
+            "https://tv.localhost./",
             "https://192.168.1.1/PLTV",
             "https://direct.test/",
             "file:///movie.mp4",
             "udp://239.1.1.1:1234",
         ] {
-            assert!(media_proxy(url, &m).is_none());
+            assert!(media_proxy(&url.parse().unwrap(), &m).is_none(), "{url}");
         }
+        assert!(media_proxy(&"https://[::ffff:8.8.8.8]/".parse().unwrap(), &m).is_some());
     }
 }

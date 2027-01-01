@@ -368,6 +368,11 @@ struct Cue {
     end: f64,
     text: String,
 }
+impl Cue {
+    fn stale_native(&self, sequence: u64, visible: bool, pos: f64) -> bool {
+        self.native && (self.id != sequence || !visible || pos >= self.end)
+    }
+}
 // At most 5.2 s of existing demuxed audio can be prepared. Keep a margin
 // for interleaving and incomplete packets, and fall back to the playback
 // clock if mpv has no usable cache timestamp.
@@ -433,17 +438,21 @@ struct Rollup {
 }
 impl Rollup {
     fn observe(&mut self, line: Option<&NativeLine>, pos: f64) -> Option<String> {
-        let text = line
-            .map(|l| l.text.split_whitespace().collect::<Vec<_>>().join(" "))
-            .unwrap_or_default();
-        if !text.is_empty() && self.screen != text {
+        // Timestamps and line breaks can change on every poll. Allocate only
+        // for new words, but still let the unchanged line reach its deadline.
+        if let Some(line) = line.filter(|l| {
+            !l.text.trim().is_empty()
+                && !l.text.split_whitespace().eq(self.screen.split_whitespace())
+        }) {
+            let text = line.text.split_whitespace().collect::<Vec<_>>().join(" ");
             let delta = rollup_delta(&self.screen, &text);
             if !delta.is_empty() {
                 if self.pending.is_empty() {
                     self.since = pos;
-                } else if !delta.starts_with(['.', ',', '?', '!', ':', ';', '。', '，', '！', '？'])
+                } else if (delta == text || text[..text.len() - delta.len()].ends_with(' '))
                     && delta.starts_with(|c: char| c.is_ascii_alphanumeric())
                 {
+                    // A partial word can grow in place ("Hel" -> "Hello").
                     self.pending.push(' ');
                 }
                 self.pending.push_str(delta);
@@ -1135,19 +1144,19 @@ impl Session {
             // A late native reply can never be shown on another cue. Drop the
             // worker (and its in-flight HTTP request) before submitting the new
             // line. Normal adjacent translations retain their warm connection.
-            if tx.running.as_ref().is_some_and(|(c, _)| {
-                c.native && (c.id != sequence || current.is_none() || pos >= c.end)
-            }) {
+            if tx
+                .running
+                .as_ref()
+                .is_some_and(|(c, _)| c.stale_native(sequence, current.is_some(), pos))
+            {
                 let (stale, _) = tx.running.take().unwrap();
                 tx.worker = None;
                 self.record(&stale, "");
             }
+            // A replacement cue may need no translation (e.g. same language).
+            // Don't submit the previous one when a retry delay expires.
             if tx.next.as_ref().is_some_and(|c| {
-                if c.native {
-                    pos >= c.end
-                } else {
-                    pos - c.end > 10.0
-                }
+                c.stale_native(sequence, current.is_some(), pos) || pos - c.end > 10.0
             }) {
                 self.record(&tx.next.take().unwrap(), "");
             }
@@ -1350,6 +1359,46 @@ mod tests {
         assert_eq!(input(3.0, "is not delayed. Next"), Some("Next".into()));
         assert_eq!(rollup_delta("They are here", "hereafter"), "hereafter");
         assert_eq!(rollup_delta("北京今天", "今天晴朗"), "晴朗");
+    }
+    #[test]
+    fn native_retry_skips_superseded_cues_even_before_their_end() {
+        let mut cue = Cue {
+            id: 4,
+            text: "Hello".into(),
+            start: None,
+            end: 10.0,
+            native: true,
+        };
+        assert!(!cue.stale_native(4, true, 5.0));
+        assert!(cue.stale_native(5, true, 5.0));
+        assert!(cue.stale_native(4, false, 5.0));
+        assert!(cue.stale_native(4, true, 10.0));
+        cue.native = false;
+        assert!(!cue.stale_native(5, false, 10.0));
+    }
+    #[test]
+    fn partial_words_and_reflow_produce_one_complete_translation_input() {
+        let mut rollup = Rollup::default();
+        let mut feed = |pos, text: &str| {
+            rollup.observe(
+                Some(&NativeLine {
+                    text: text.into(),
+                    start: Some(pos),
+                    end: None,
+                }),
+                pos,
+            )
+        };
+        for (t, text) in [
+            (1.0, "Hel"),
+            (1.1, "Hello"),
+            (1.2, "Hello wo"),
+            (1.3, "Hello\nworld"),
+        ] {
+            assert_eq!(feed(t, text), None);
+        }
+        assert_eq!(feed(2.1, "Hello   world"), Some("Hello world".into()));
+        assert_eq!(feed(3.0, "Hello\nworld"), None);
     }
     #[test]
     fn isolated_fillers_do_not_hide_real_sentences() {
