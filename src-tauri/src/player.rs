@@ -139,9 +139,11 @@ fn live_budget_mib() -> u64 {
 
 // mpv takes seconds here and converts to AV_TIME_BASE internally. Only
 // shorten the first attempt, never the original URL after a variant failed.
-// Ask the decoder to avoid frame-thread delay on the first live attempt.
-// Keep normal A/V sync and hardware selection.
-const LIVE_PROBE: &str = "demuxer-lavf-analyzeduration=0.10,vd-lavc-o=flags=+low_delay";
+// Late AAC packets on sliding HLS can miss a 100 ms probe. Playback then
+// works, but both recordings and speech samples fail with no sample rate.
+// Keep low-delay decoding and allow half a second of media for discovery.
+const LIVE_PROBE: &str =
+    "demuxer-lavf-probe-info=yes,demuxer-lavf-analyzeduration=0.50,vd-lavc-o=flags=+low_delay";
 // Keep the ASR look-ahead (5.2 s) and a margin. A fast server should not
 // deliver half an hour of a programme in the first few seconds of viewing.
 const READ_AHEAD: u32 = 8;
@@ -209,6 +211,7 @@ struct TextTrack {
     id: String,
     previous: Option<String>,
     visibility: String,
+    interrupted: Option<NativeLine>,
 }
 fn text_codec(codec: &str) -> bool {
     matches!(
@@ -280,6 +283,7 @@ pub struct Playback {
     pub buffering: bool,
     pub ended: bool,
     pub recording: bool,
+    pub recording_pending: bool,
     pub recording_seconds: u64,
     pub recording_message: Option<String>,
 }
@@ -679,7 +683,7 @@ impl Player {
             // Skipping discovery can play H.264/AAC but leave the demuxer
             // without dimensions / sample rate. Then dump-cache cannot write
             // a header, even if captions are enabled long after the first frame.
-            let start = format!("{cache},demuxer-lavf-probe-info=yes,{LIVE_PROBE}");
+            let start = format!("{cache},{LIVE_PROBE}");
             if self
                 .command(&["loadfile", &hls.url, "replace", "-1", &start])
                 .is_err()
@@ -729,6 +733,11 @@ impl Player {
     // mpv's own rendering while the styled bilingual overlay owns the screen.
     pub fn prefer_text(&mut self) -> bool {
         let current = self.property("sid");
+        // Selecting a new demuxer stream interrupts an active dump. A track
+        // suspended for Matroska compatibility is restored when it closes.
+        if self.recording() && self.text_track.is_some() {
+            return true;
+        }
         let count = self
             .property("track-list/count")
             .parse::<usize>()
@@ -756,6 +765,9 @@ impl Player {
             self.restore_text();
             return false;
         };
+        if self.recording() && id != current {
+            return false;
+        }
         if self
             .text_track
             .as_ref()
@@ -777,11 +789,28 @@ impl Player {
             id,
             previous,
             visibility,
+            interrupted: None,
         });
         self.cancel_excerpt();
         true
     }
-    pub fn native_line(&self) -> Option<NativeLine> {
+    pub fn native_line(&mut self, position: f64) -> Option<NativeLine> {
+        let line = self.read_native_line();
+        // A non-seekable source cannot resend a subtitle packet when the
+        // track returns. Retain only the interrupted cue until its own end.
+        let interrupted = &mut self.text_track.as_mut()?.interrupted;
+        if line.is_some()
+            || !interrupted.as_ref().is_some_and(|c| {
+                c.start.is_some_and(|start| start <= position)
+                    && c.end
+                        .is_some_and(|end| position < end && end - position < 3600.)
+            })
+        {
+            *interrupted = None;
+        }
+        line.or_else(|| interrupted.clone())
+    }
+    fn read_native_line(&self) -> Option<NativeLine> {
         let track = self.text_track.as_ref()?;
         if self.property("sid") != track.id {
             return None;
@@ -809,7 +838,7 @@ impl Player {
     }
     fn restore_text(&mut self) {
         if let Some(track) = self.text_track.take() {
-            if let Some(previous) = track.previous {
+            if let Some(previous) = track.previous.filter(|sid| !self.recorder.defer_sid(sid)) {
                 let _ = self.set(
                     "sid",
                     if previous.is_empty() {
@@ -1191,6 +1220,8 @@ impl Player {
         }
         if self.recorder.finished() {
             self.finish_recording();
+        } else if self.recorder.pending() {
+            self.advance_recording();
         }
         self.recover_startup(Instant::now());
     }
@@ -1243,6 +1274,7 @@ impl Player {
             dropped: number("decoder-frame-drop-count"),
             buffering: self.property("paused-for-cache") == "yes",
             recording: self.recording(),
+            recording_pending: self.recorder.pending(),
             recording_seconds: self.recorder.elapsed(),
             recording_message: self.recorder.message.clone(),
             // Status also has non-UI readers (captions, diagnostics). Keep EOF

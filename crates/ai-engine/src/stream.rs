@@ -369,16 +369,15 @@ impl Stream {
         };
         let original = original.chars().take(4000).collect::<String>();
         self.previous = text;
-        let mut reply =
-            serde_json::json!({"original":original,"detected_language":language,"probed":probe});
-        if matches!(self.decoder, Decoder::Sense(_)) {
-            // Include carried audio and subtract the tail retained at a pause.
-            // The player's clock is the end of the latest cache excerpt.
-            let lead = leading_quiet(&fresh);
-            reply["start_back_ms"] = ((fresh.len() - lead + self.pending.len()) / 16).into();
-            reply["end_back_ms"] = (self.pending.len() / 16).into();
-        }
-        Ok(reply.to_string())
+        // Both decoders can run ahead. Time the new speech, excluding Whisper's
+        // repeated context, leading silence and any tail kept for the next hop.
+        let lead = leading_quiet(&fresh);
+        Ok(serde_json::json!({
+            "original":original, "detected_language":language, "probed":probe,
+            "start_back_ms": (fresh.len() - lead + self.pending.len()) / 16,
+            "end_back_ms": self.pending.len() / 16,
+        })
+        .to_string())
     }
 }
 // Excess initial silence makes short words sensitive to the feature frame

@@ -66,5 +66,10 @@
   <button id="view-channels" aria-controls="channel-sidebar" aria-expanded="false"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h.5M4 12h.5M4 18h.5M9 6h11M9 12h11M9 18h11"/></svg>频道列表</button>
   <button id="view-multi-exit" hidden>退出多路播放</button><button id="view-return" hidden>返回直播</button><button id="view-floating" title="将画面缩小并保持在最前面">小窗置顶</button><button id="view-pin" aria-pressed="false" title="总在最前面">置顶</button><button id="exit-cinema" title="Esc">回到正常模式</button>
 </div>
+<aside id="record-notice" aria-label="录制提示" hidden>
+  <span id="record-message" role="status" aria-live="polite"></span>
+  <button id="record-open" type="button">打开目录</button>
+  <button id="record-dismiss" type="button" aria-label="关闭录制提示">×</button>
+</aside>
 <aside id="programme-notices" aria-label="预约节目提醒" aria-live="polite" hidden></aside>
 <div id="language-notice" hidden><strong id="language-message"></strong><span id="language-countdown"></span><button id="language-switch">立即切换</button><button id="language-dismiss">×</button></div></body></html>

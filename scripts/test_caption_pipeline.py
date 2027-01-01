@@ -36,6 +36,9 @@ class Services(Fixture):
         s.text.append(original)
         if original == 'First cue':
             time.sleep(7.5)
+        if original == 'recovered':
+            s.translation_start = time.monotonic()
+            time.sleep(.9)
         translated={'First cue':'第一句','Second cue':'第二句','早上好':'Good morning!','recovered':'已恢复'}[original]
         direction='into English only' if original=='早上好' else 'into Simplified Chinese'
         assert direction in json.loads(data)['messages'][0]['content']
@@ -107,11 +110,16 @@ def run():
             assert time.monotonic()-start<3
             print('PASS cancel in-flight ASR and reopen immediately',flush=True)
             deadline=time.monotonic()+35
+            first_original=None
             while view()['translation']!='已恢复':
                 v=view()
                 assert v['enabled'] and v['original'] not in ('cancelled','That...')
                 assert time.monotonic()<deadline, (v['status'],server.audio)
+                if v['original']=='recovered' and first_original is None:
+                    assert not v['translation']
+                    first_original=time.monotonic()
                 time.sleep(.1)
+            assert first_original is not None and first_original-server.translation_start < .5
             assert server.audio==6 and 'cancelled' not in server.text and 'That...' not in server.text
             assert cmd('get_journal')[0]['translation']=='已恢复'
             toggle(False)

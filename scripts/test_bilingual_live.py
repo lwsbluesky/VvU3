@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import threading
 import time
 from benchmark_bilingual import synthesize
 from regression_desktop import FIX, Fixture, app, invoke, portable, station, wait
@@ -21,11 +22,13 @@ class Speech(Fixture):
         messages=json.loads(data)['messages']
         target='en' if 'into English only' in messages[0]['content'] else 'zh'
         self.server.received.append((messages[-1]['content'],target,len(messages)))
+        self.server.allow_translation.wait(4)
         self.reply(json.dumps({'choices':[{'message':{'content':'English result' if target=='en' else '中文译文'}}]}).encode(),'application/json')
 
 def run():
     with portable() as folder, station(folder) as server:
         server.RequestHandlerClass=Speech;server.received=[]
+        server.allow_translation=threading.Event()
         md=folder/'data/models';md.mkdir(exist_ok=True);model=md/'ggml-tiny.bin'
         shutil.copyfile(FIX/model.name,model)
         (md/'tiny.ready').write_text(hashlib.sha256(model.read_bytes()).hexdigest())
@@ -46,9 +49,24 @@ def run():
                 cfg=cmd('get_settings');cfg.update(asr_mode='offline',offline_model='tiny',asr_language=lang+'-'+('CN' if lang=='zh' else 'US'),
                     ai_endpoint=server.base+'/translate',ai_model='fixture',translate_subtitles=True)
                 cmd('save_settings',settings=cfg);assert cmd('get_settings')['asr_language']==lang
+                server.allow_translation.clear()
                 js('lang=>play(channels.find(c=>c.name===lang))',lang)
                 wait(lambda:cmd('status')['playback']['phase']=='playing')
                 start=time.monotonic();wait(lambda:cmd('caption_status')['enabled']);seen={};errors=[]
+                # The original should follow the voice after 600 ms of silence,
+                # even though the translator has not returned the first pair.
+                while True:
+                    data=cmd('status')
+                    if data['captions']['original']:
+                        break
+                    assert time.monotonic()-start<5, data['captions']['status']
+                    time.sleep(.025)
+                cue=data['captions']
+                position=data['playback']['position']
+                print(lang,'first original: start',cue['media_start'],'seen at',position,flush=True)
+                assert not cue['translation'] and .50 <= cue['media_start'] <= position
+                assert position - cue['media_start'] < .50
+                server.allow_translation.set()
                 while time.monotonic()-start<14:
                     v=cmd('caption_status')
                     if v['translation'] and v['sequence'] not in seen:

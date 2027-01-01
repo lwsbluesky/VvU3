@@ -47,6 +47,10 @@ class OfflineTests(unittest.TestCase):
             self.assertNotIn('translation',json.loads(r['text']))
         self.assertIn('hello',json.loads(frames[0]['text'])['original'].lower())
         self.assertIn('hello',json.loads(frames[2]['text'])['original'].lower())
+        for frame in frames:
+            cue=json.loads(frame['text'])
+            if cue['original']:
+                self.assertGreater(cue['start_back_ms'], cue['end_back_ms'])
 
     def test_actual_recognition(self):
         result = self.request()

@@ -1,14 +1,20 @@
 """Record the synthetic feed, then decode video frames and audible PCM from disk."""
 from array import array
+from collections import Counter
 import subprocess
+import threading
 import time
 
 from regression_desktop import Fixture, app, expect_error, invoke, portable, station, wait
-from test_mouse_playback import u, windows
+from test_floating_window import client, video_covers
+from test_live_controls import RollingHls
+from test_mouse_playback import bounds, u, windows
 
 
 class RecordingStation(Fixture):
     def do_GET(self):
+        if self.path == '/subtitled.mp4':
+            return self.reply(self.server.movie, 'video/mp4')
         if self.path.endswith('.ts'):
             self.server.segments.append(self.path)
         return super().do_GET()
@@ -23,6 +29,7 @@ def check_file(path, minimum=1, maximum=20):
     frame = 32 * 18
     assert minimum <= len(video)/(frame*15) <= maximum and video[:frame] != video[-frame:], len(video)
     assert minimum <= len(audio)/16000 <= maximum and max(map(abs, audio)) > 300, len(audio)
+    assert abs(len(video)/(frame*15) - len(audio)/16000) < 2.2, 'audio/video lengths diverged'
     print('PASS decoded moving video and audible sound:', len(video)//frame, 'frames,',
           round(len(audio)/16000, 2), 's audio', flush=True)
 
@@ -35,10 +42,26 @@ def exercise(folder, server, page):
     path = folder/'data/recordings'
     files = lambda: sorted(path.glob('*.mkv'))
     main = wait(lambda: windows(page.pid, 'Tauri Window'))[0]
+
+    def exposed(control):
+        # DOM visibility alone cannot detect a native child covering a badge.
+        x, y, ratio = js('''id=>{
+            const r=$(id).getBoundingClientRect();
+            return [r.left+r.width/2,r.top+r.height/2,devicePixelRatio];
+        }''', control)
+        left, top = client(main)[:2]
+        x, y = left + round(x*ratio), top + round(y*ratio)
+        hosts = windows(page.pid, 'VvU3.Video', main)
+        if not hosts:
+            return False
+        l, t, r, b = bounds(hosts[0])
+        return not (l <= x < r and t <= y < b and video_covers(hosts[0], x-l, y-t))
+
     wait(lambda: js("sourceData && !isLoading && performance.getEntriesByName('catalog-ready').length"))
     assert js("$('record-video').disabled")
-    assert command('import_text', text=f'A,{server.base}/a.m3u8\nB,{server.base}/b.m3u8') == 2
-    js('sourceAdded(2).then(()=>play(channels[0]))')
+    playlist = f'A,{server.base}/a.m3u8\nB,{server.base}/b.m3u8\nC,{server.base}/subtitled.mp4'
+    assert command('import_text', text=playlist+f'\nD,{server.base}/ch0.m3u8') == 4
+    js('sourceAdded(4).then(()=>play(channels[0]))')
     wait(playing)
     js("action('mute')")
     session = state()['session']
@@ -47,16 +70,33 @@ def exercise(folder, server, page):
     time.sleep(.7)
     assert 1 <= len(server.segments) < 12, server.segments
     opens = len(server.requests)
+    assert js("""$('record-indicator').hidden && $('record-notice').hidden &&
+        getComputedStyle($('record-video'),'::before').backgroundColor==='rgb(187, 193, 203)'""")
     js("$('record-video').click()")
     wait(lambda: js("['record-video','view-record'].every(id=>$(id).getAttribute('aria-pressed')==='true')"))
     expect_error(lambda: command('control', session=session, action='record-start', value=0), '正在录制')
     assert len(files()) == 1
+    wait(lambda: js("!$('record-indicator').hidden && !$('record-notice').hidden"))
+    assert str(files()[0]) in js("$('record-message').textContent")
+    assert js("""(()=>{
+        const badge=$('record-indicator'),r=badge.getBoundingClientRect(),v=primarySlot.getBoundingClientRect();
+        return r.top>=v.top && r.top<v.top+30 && v.right-r.right<30 &&
+            getComputedStyle(badge,'::before').backgroundColor==='rgb(255, 54, 72)';
+    })()""")
+    wait(lambda: exposed('record-indicator'))
     wait(lambda: state()['playback']['recording_seconds'] >= 3)
     assert len(server.requests) == opens
     js("toggleFullscreen().then(()=>revealViewControls())")
     wait(lambda: js("cinema && $('view-record').offsetWidth>0"))
+    wait(lambda: exposed('record-indicator') and exposed('record-open'))
+    js("$('record-dismiss').click();hideViewControls()")
+    assert js("$('record-notice').hidden && !$('record-indicator').hidden")
+    wait(lambda: exposed('record-indicator'))
+    js("revealViewControls()")
     js("$('view-record').click()")
     wait(lambda: js("!recordingBusy && $('recordings').title.includes('录像已保存')"))
+    assert js("$('record-indicator').hidden && !$('record-notice').hidden")
+    assert str(files()[0]) in js("$('record-message').textContent")
     js('toggleFullscreen()')
     assert state()['session'] == session and not state()['playback']['recording']
     first = files()[0]
@@ -92,26 +132,59 @@ def exercise(folder, server, page):
     wait(lambda: server.calls.count('/asr') > count, 12)
     js("setCaptions(false)")
     print('PASS continuous recording, pause closes file, speech resumes', flush=True)
+    # Both cases used to leave an unusable MKV. A selected MP4 text track
+    # rejects the header, and the 16 s GOP exceeds the 8 s initial prefetch.
+    js("play(channels[2])")
+    wait(playing)
+    js("setCaptions(true)")
+    wait(lambda: command('caption_status')['original'] == 'Test line')
+    js("toggleRecording()")
+    wait(lambda: js("!$('record-indicator').hidden"))
+    assert '字幕轨' in js("$('record-message').textContent")
+    wait(lambda: state()['playback']['recording_seconds'] >= 2)
+    js("toggleRecording()")
+    wait(lambda: not state()['playback']['recording'])
+    check_file(files()[3], maximum=20.1)
+    wait(lambda: command('caption_status')['original'] == 'Test line')
+    js("setCaptions(false)")
+    print('PASS long GOP, MP4 subtitle suspension and restoration', flush=True)
     js("play(channels[0])")
     wait(playing)
     js("$('listen-only').click()")
     wait(lambda: state()['audioOnly'])
     expect_error(lambda: command('control', session=state()['session'], action='record-start', value=0), '画面和声音')
-    assert len(files()) == 3
+    assert len(files()) == 4
     js("$('listen-only').click()")
     wait(lambda: not state()['audioOnly'] and playing())
-    wait(lambda: state()['playback']['width'] == 320)
-    js('toggleRecording()')
+    # Close the window while recording a real-time sliding live playlist.
+    server.segments, server.payload, server.lock = Counter(), Counter(), threading.Lock()
+    server.count = sum(k.startswith('live') and k.endswith('.ts') for k in server.files)
+    server.start = time.monotonic()
+    server.RequestHandlerClass = RollingHls
+    js("play(channels[3])")
+    wait(playing)
+    js("$('float-window').click()")
+    wait(lambda: js('floating && !windowBusy'))
+    js("revealViewControls();$('view-record').click()")
+    wait(lambda: js("!$('record-indicator').hidden && !$('record-notice').hidden"))
+    wait(lambda: exposed('record-indicator') and exposed('record-open'))
     wait(lambda: state()['playback']['recording_seconds'] >= 2)
     js("void call('close_player')")
     wait(lambda: not u.IsWindow(main))
-    assert len(files()) == 4
-    check_file(files()[3])
+    assert len(files()) == 5
+    check_file(files()[4])
     print('PASS prefetch bound, mute, fullscreen, no extra open, switch, stale session, audio-only and close')
 
 
 if __name__ == '__main__':
     with portable() as folder, station(folder, speech=True) as server:
+        (folder/'text.srt').write_text('1\n00:00:00,100 --> 00:00:19,000\nTest line\n')
+        subprocess.run(['ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i',
+                        'testsrc2=size=320x180:rate=15', '-f', 'lavfi', '-i', 'sine=sample_rate=48000',
+                        '-i', 'text.srt', '-t', '20', '-c:v', 'libx264', '-preset', 'ultrafast',
+                        '-g', '240', '-c:a', 'aac', '-c:s', 'mov_text', '-movflags', '+faststart',
+                        'movie.mp4'], cwd=folder, check=True, timeout=20)
+        server.movie = (folder/'movie.mp4').read_bytes()
         server.segments = []
         server.RequestHandlerClass = RecordingStation
         with app(folder) as page:

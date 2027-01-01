@@ -80,6 +80,7 @@ primaryCell.innerHTML=`<div class="pane-heading">
   <button id="pane-fullscreen" title="全屏播放当前画面">全屏</button>
 </div>`;
 primaryCell.append(primarySlot);surface.append(primaryCell);
+primarySlot.insertAdjacentHTML('beforeend','<span id="record-indicator" aria-label="正在录制" hidden></span>');
 primarySlot.insertAdjacentHTML('beforeend',animationMarkup());
 let extraPanes=[],isLoading=false,settingsView=null,windowBusy=false;
 let zoomed=false,paneWork=Promise.resolve(),paneRevision=0;
@@ -115,7 +116,9 @@ function layoutStudio(){
   const overlay=viewControls.hidden?null:rect(viewControls);
   const closeButton=close.hidden?null:rect(close);
   const notice=$('programme-notices').hidden?null:rect($('programme-notices'));
-  const layout={generation:session.generation,rects,visible,showMain,fitClient:cinema,overlay,notice,closeButton};
+  const recordingNotice=$('record-notice').hidden?null:rect($('record-notice'));
+  const recordingBadge=$('record-indicator').hidden?null:rect($('record-indicator'));
+  const layout={generation:session.generation,rects,visible,showMain,fitClient:cinema,overlay,notice,closeButton,recordingNotice,recordingBadge};
   const key=JSON.stringify(layout);
   if(key===lastVideoLayout)return;
   lastVideoLayout=key;
@@ -432,6 +435,8 @@ $('exit-cinema').onclick=()=>attempt(()=>changeWindow(async mode=>{
 for(const [from,to] of [['view-previous','previous'],['view-next','next'],['view-pause','pause'],['view-mute','mute'],['view-return','return-live']])
   $(from).onclick=()=>{revealViewControls();$(to).click();};
 new ResizeObserver(refreshViewport).observe(viewControls);
+new ResizeObserver(refreshViewport).observe($('record-notice'));
+new ResizeObserver(refreshViewport).observe($('record-indicator'));
 document.addEventListener('pointermove',pointerMoved);
 document.addEventListener('pointerdown',()=>resetCursorTimer(),true);
 document.addEventListener('pointerup',()=>resetCursorTimer(),true);

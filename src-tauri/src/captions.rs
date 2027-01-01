@@ -54,6 +54,7 @@ pub struct Captions {
 // worker that has consumed programme audio or any translation credentials.
 pub struct Preload {
     language: String,
+    model: String,
     worker: LiveWorker,
     started: Instant,
     _pin: std::sync::Arc<()>,
@@ -70,7 +71,7 @@ fn speech_only(settings: &Settings) -> Settings {
     }
     speech
 }
-pub fn preload_sense(state: &Shared) -> Option<Preload> {
+pub fn preload_local(state: &Shared) -> Option<Preload> {
     let mut speech = {
         let settings = state.features.settings.lock().ok()?;
         // Track language is not available during tuning. With skipping on,
@@ -86,13 +87,11 @@ pub fn preload_sense(state: &Shared) -> Option<Preload> {
     if let Some(model) = speech.language_models.get(&speech.asr_language) {
         speech.offline_model = model.clone();
     }
-    if speech.offline_model != "sensevoice" {
-        return None;
-    }
-    let pin = crate::models::acquire(state, "sensevoice")?;
+    let pin = crate::models::acquire(state, &speech.offline_model)?;
     let worker = LiveWorker::start(&state.runtime.join("vvu3-ai-engine.exe"), &speech).ok()?;
     Some(Preload {
         language: speech.asr_language,
+        model: speech.offline_model,
         worker,
         started: Instant::now(),
         _pin: pin,
@@ -266,7 +265,7 @@ fn configure(
         .filter(|p| {
             !native
                 && local_ready
-                && settings.offline_model == "sensevoice"
+                && p.model == settings.offline_model
                 && p.language == settings.asr_language
         })
         .map(|p| p.worker);
@@ -417,9 +416,9 @@ impl Timeline {
     fn due(&mut self, pos: f64) -> Option<Prepared> {
         let head = self.0.front()?;
         let start = head.cue.start?;
-        // Give a nearly ready pair a brief grace period. Never delay video,
-        // reveal text early, or let a stalled service freeze the transcript.
-        if pos < start || (head.awaiting && head.reply.is_none() && pos < start + 0.60) {
+        // Translation can fill in the visible line later. Never delay the
+        // original past speech onset, or reveal a prepared pair in silence.
+        if pos < start {
             return None;
         }
         self.0.pop_front()
@@ -474,8 +473,8 @@ impl Rollup {
         let stopped = self.pending.ends_with(['.', '!', '?', '。', '！', '？']);
         if !self.pending.is_empty()
             && (duration >= 2.8
-                || pos - self.changed >= 0.75
-                || (stopped && duration >= 0.45)
+                || pos - self.changed >= 0.40
+                || (stopped && duration >= 0.12)
                 || self.pending.chars().count() >= 110)
         {
             return Some(std::mem::take(&mut self.pending));
@@ -624,12 +623,8 @@ impl Session {
     }
     fn accept(&self, cue: Cue, tx: &mut Lane<Cue>) {
         let translate = self.translate_cue(&cue.text);
-        // Timed text follows the track exactly. Speech is presented from the
-        // translator lane below, so the next recognition cannot erase a pair
-        // just before its translation arrives.
-        if cue.native || !translate {
-            self.display(&cue, None);
-        }
+        // Online speech and native lines are already due when accepted.
+        self.display(&cue, None);
         if translate {
             if let Some(skipped) = tx.next.replace(cue) {
                 self.record(&skipped, "");
@@ -685,7 +680,7 @@ impl Session {
         // Automatic activation follows the first UI poll, not the first audio
         // packet. Preserve the attack and a deterministic first window when
         // tuning from zero. Never rewind a seek or a manual mid-show start.
-        if sense
+        if local_ready
             && !native
             && asr.worker.is_some()
             && self.key.epoch == 0
@@ -696,8 +691,6 @@ impl Session {
         let mut timeline = Timeline::default();
         let mut previous_pos = last;
         let mut sequence = 0u64;
-        let mut shown_speech = 0;
-        let mut hold_until = Instant::now();
         let mut languages = Languages::default();
         let mut retry_capture = Instant::now();
         let mut retry_at_clock = false;
@@ -715,12 +708,18 @@ impl Session {
         let mut last_audio = None;
         let mut check_layout = Instant::now();
         let mut paused = false;
+        let startup = Instant::now();
         while self.active() {
-            let fast = sense && !native;
+            let prefetch = local_ready && !native;
             let interval = if paused {
                 180
-            } else if fast {
-                50
+            } else if prefetch && last_audio.is_none() && startup.elapsed() < Duration::from_secs(1)
+            {
+                // The first cache copy and first inference have separate
+                // completions. Avoid adding a full polling period to each.
+                12
+            } else if prefetch || asr.running.is_some() || tx.running.is_some() {
+                40
             } else {
                 80
             };
@@ -745,7 +744,7 @@ impl Session {
                     has_track = player.prefer_text();
                     check_track = Instant::now() + Duration::from_secs(2);
                 }
-                let line = player.native_line();
+                let line = player.native_line(playback.position);
                 let resized = Instant::now() >= check_layout && {
                     check_layout = Instant::now() + Duration::from_millis(250);
                     player.subtitle_resized()
@@ -755,7 +754,7 @@ impl Session {
                         let _ = player.styled_subtitle(&v.original, &v.translation, &self.settings);
                     });
                 }
-                let cached = if fast && !paused {
+                let cached = if prefetch && !paused {
                     player.cache_time()
                 } else {
                     None
@@ -772,7 +771,7 @@ impl Session {
             let running = playback.phase == "playing" && !playback.paused;
             // A paused-for-cache flag can coexist with advancing timestamps.
             // For local inference only, the media clock remains authoritative.
-            let playing = running && (fast || !playback.buffering);
+            let playing = running && (prefetch || !playback.buffering);
             // Silence between cues is normal. Only fall back on a silent text
             // track when a local model is ready; never upload audio for a gap.
             // Capture may run ahead of playback. Detect seeks against the
@@ -783,7 +782,7 @@ impl Session {
             }
             let use_text =
                 has_track && (!local_ready || line.is_some() || pos - quiet_since < 12.0);
-            let reset = use_text != native || rewind || (fast && pos - previous_pos > 2.5);
+            let reset = use_text != native || rewind || (prefetch && pos - previous_pos > 2.5);
             previous_pos = pos;
             if reset {
                 discard_dump = busy;
@@ -801,7 +800,6 @@ impl Session {
                 last_audio = None;
                 asr = Lane::default();
                 tx = Lane::default();
-                hold_until = Instant::now();
                 self.clear_line(if native { "native" } else { &speech.asr_mode });
             }
             // Completion can arrive after a track switch/seek. Discard exactly
@@ -931,9 +929,11 @@ impl Session {
             } else {
                 horizon(pos, cached)
             };
-            // Previews cannot be translated and cost a second local inference.
-            let preview = fast
-                && !self.settings.translation_ready()
+            // Even in bilingual mode a preview stays local. Wait for the
+            // language decision when a target language can suppress speech.
+            let preview = sense
+                && !native
+                && self.settings.skip_target().is_none()
                 && !retry_at_clock
                 && asr.running.is_none()
                 && timeline.0.is_empty()
@@ -943,7 +943,7 @@ impl Session {
             if !native
                 && playing
                 && !busy
-                && (!sense || asr.next.is_none())
+                && (!local_ready || asr.next.is_none())
                 && (preview || available >= last + step)
                 && Instant::now() >= retry_capture
             {
@@ -976,7 +976,7 @@ impl Session {
                 match result {
                     _ if preview => tried_preview = true,
                     Ok(()) => {
-                        speculative = (sense && end > pos).then_some((last, sequence));
+                        speculative = (local_ready && end > pos).then_some((last, sequence));
                         tried_preview = false;
                         sequence = id;
                         last = end;
@@ -1008,7 +1008,7 @@ impl Session {
                     // With little audio in front of playback, waiting for a
                     // second hop adds two seconds of latency. Keep long context
                     // when cached audio can cover that hop before presentation.
-                    (true, probe) if sense && c.end - pos < 3.6 && available < c.end + step => {
+                    (true, probe) if c.end - pos < 3.6 && available < c.end + step => {
                         if probe {
                             "stream_now_probe"
                         } else {
@@ -1118,7 +1118,7 @@ impl Session {
                                 end: clip.end,
                                 text: original.into(),
                             };
-                            if sense {
+                            if local_ready {
                                 let back =
                                     value["start_back_ms"].as_u64().unwrap_or(2000) as f64 / 1000.0;
                                 cue.start = Some((clip.end - back).max(0.0));
@@ -1177,13 +1177,9 @@ impl Session {
                 } else {
                     self.record(&cue, result.as_deref().unwrap_or(""));
                     self.display(&cue, Some(result.as_deref().map_err(String::as_str)));
-                    if !cue.native && result.is_ok() && cue.id >= shown_speech {
-                        shown_speech = cue.id;
-                        hold_until = Instant::now() + Duration::from_millis(1250);
-                    }
                 }
             }
-            if sense && !native {
+            if local_ready && !native {
                 // Pair prepared speech and translation on the media clock.
                 // A late reply can only update the matching visible line.
                 if playing {
@@ -1218,22 +1214,6 @@ impl Session {
                                 .as_ref()
                                 .map(|r| r.as_deref().map_err(String::as_str)),
                         );
-                    }
-                }
-            } else if (!native || rollup.active) && Instant::now() >= hold_until {
-                // Prefer a pair for 600 ms, then show the original even if the
-                // translation service is slow. Keep only the latest waiting line.
-                let active = tx
-                    .running
-                    .as_ref()
-                    .filter(|(_, since)| since.elapsed() < Duration::from_secs(3));
-                if active.is_some_and(|(_, since)| since.elapsed() < Duration::from_millis(600)) {
-                    continue;
-                }
-                if let Some(cue) = active.map(|(cue, _)| cue).or(tx.next.as_ref()) {
-                    if cue.id > shown_speech {
-                        self.display(cue, None);
-                        shown_speech = cue.id;
                     }
                 }
             }
@@ -1319,8 +1299,7 @@ mod tests {
         assert_eq!(lane.next.as_ref().unwrap().id, 2);
         queue.find(2).unwrap().reply = Some(Ok("second".into()));
         assert!(queue.due(1.99).is_none());
-        assert!(queue.due(2.0).is_none());
-        assert_eq!(queue.due(2.61).unwrap().cue.id, 1);
+        assert_eq!(queue.due(2.0).unwrap().cue.id, 1);
         assert!(queue.due(2.0).is_none());
         assert!(queue.find(1).is_none());
         assert_eq!(queue.due(4.05).unwrap().reply.unwrap().unwrap(), "second");

@@ -245,9 +245,7 @@ impl LiveWorker {
         let mut worker = AiWorker::start(path, settings)?;
         #[cfg(windows)]
         let job = worker._job.clone();
-        let preheat = settings.asr_mode == "offline"
-            && settings.offline_model == "sensevoice"
-            && !settings.translate_subtitles;
+        let preheat = settings.asr_mode == "offline" && !settings.translate_subtitles;
         let (input, requests) = mpsc::sync_channel(1);
         let (results, output) = mpsc::sync_channel(1);
         std::thread::Builder::new()

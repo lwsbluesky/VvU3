@@ -206,34 +206,43 @@ function updateProgrammeProgress(playback,now=Date.now()/1000){
 function time(value) {const s=Math.floor(Math.max(0,value||0));return `${Math.floor(s/60).toString().padStart(2,'0')}:${(s%60).toString().padStart(2,'0')}`;}
 let recordingBusy=false,recordingNotice='',noticeTimerId;
 const recordButtons=[$('record-video'),$('view-record')];
+function dismissRecordingNotice(){
+  clearTimeout(noticeTimerId);
+  $('record-notice').hidden=true;
+  refreshViewport();
+}
 function recordingFeedback(text){
   const folder=$('recordings');
   clearTimeout(noticeTimerId);
   folder.title=text+' · 点击打开录像目录';
-  folder.dataset.notice='true';
-  setText('recordings',text+' · 打开目录');
-  noticeTimerId=setTimeout(()=>{
-    delete folder.dataset.notice;
-    setText('recordings','录像目录');
-  },8000);
+  setText('record-message',text);
+  $('record-notice').hidden=false;
+  refreshViewport();
+  noticeTimerId=setTimeout(dismissRecordingNotice,8000);
 }
 function updateRecording(p){
   const on=!!p?.recording;
+  const pending=on&&p.recording_pending;
+  const elapsed=time(p?.recording_seconds);
   const ready=videoReady()&&!p?.paused&&!lastStatus?.audioOnly;
   for(const button of recordButtons){
     button.disabled=recordingBusy||pendingTune!==0||(!on&&!ready);
     button.setAttribute('aria-pressed',String(on));
-    button.setAttribute('aria-label',on?'停止录制':'开始录制');
+    button.setAttribute('aria-label',pending?'取消录制':on?'停止录制':'开始录制');
     button.title=on?'停止录制并保存 (R)':'录制节目画面与原声 (R)，时移时录最新直播，录制时暂停语音识别';
-    const text=on?time(p.recording_seconds):'录制';
+    const text=pending?'准备中':on?elapsed:'录制';
     if(button.textContent!==text)button.textContent=text;
   }
+  const badge=$('record-indicator'),hide=!on||!!pending;
+  if(!hide)setText('record-indicator',elapsed);
+  if(badge.hidden!==hide){badge.hidden=hide;refreshViewport();}
   if(p?.recording_message&&p.recording_message!==recordingNotice)recordingFeedback(p.recording_message);
   recordingNotice=p?.recording_message||'';
 }
 async function toggleRecording(){
   if(recordingBusy||pendingTune||!videoReady())return;
   const on=!!lastStatus?.playback?.recording;
+  if(!on&&(lastStatus.playback.paused||lastStatus.audioOnly))return;
   recordingBusy=true;updateRecording(lastStatus.playback);
   try{
     await action(on?'record-stop':'record-start');
@@ -245,11 +254,12 @@ async function toggleRecording(){
   }
 }
 for(const button of recordButtons)button.onclick=toggleRecording;
-$('recordings').onclick=()=>attempt(()=>call('open_recordings'));
+$('record-dismiss').onclick=dismissRecordingNotice;
+$('record-open').onclick=$('recordings').onclick=()=>attempt(()=>call('open_recordings'));
 function diagnosticRow(label,value){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=String(value??'—');$('diagnostics').append(dt,dd);}
 function renderDiagnostics(data) {
   const p=data.playback||{};$('diagnostics').replaceChildren();
-  [['应用版本','2.0.5 · 开发预览'],['播放状态',p.phase||'内核不可用'],['会话代次',`${data.session.generation} / epoch ${data.session.epoch}`],['取流方式',p.transport||'—'],['视频编码',p.codec||'—'],['分辨率',p.width?`${p.width} × ${p.height}`:'—'],['实际硬解',p.hwdec||'尚无信息'],['解码丢帧',p.dropped??'—'],['媒体位置',time(p.position)],['数据模式',data.portable?'便携（当前 Windows 用户保护）':'系统用户目录 · VvU3-V2'],['AI 进程',data.aiEnabled?'已启动':'未启动'],['错误',data.initialError||p.error||'无']].forEach(([a,b])=>diagnosticRow(a,b));
+  [['应用版本','2.0.6 · 开发预览'],['播放状态',p.phase||'内核不可用'],['会话代次',`${data.session.generation} / epoch ${data.session.epoch}`],['取流方式',p.transport||'—'],['视频编码',p.codec||'—'],['分辨率',p.width?`${p.width} × ${p.height}`:'—'],['实际硬解',p.hwdec||'尚无信息'],['解码丢帧',p.dropped??'—'],['媒体位置',time(p.position)],['数据模式',data.portable?'便携（当前 Windows 用户保护）':'系统用户目录 · VvU3-V2'],['AI 进程',data.aiEnabled?'已启动':'未启动'],['错误',data.initialError||p.error||'无']].forEach(([a,b])=>diagnosticRow(a,b));
 }
 function poll(fresh=false) {
   if(!invoke)return Promise.resolve();

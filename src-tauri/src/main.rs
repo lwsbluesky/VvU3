@@ -548,7 +548,7 @@ async fn tune(
         drop(m);
         // Begin the media open first, never load a model for a stale lookup.
         if preload && ticket == state.tune_request.load(Ordering::Acquire) {
-            if let Some(warm) = captions::preload_sense(&state) {
+            if let Some(warm) = captions::preload_local(&state) {
                 let m = state.model.lock().map_err(|_| "播放状态不可用")?;
                 if m.key == key && ticket == state.tune_request.load(Ordering::Acquire) {
                     state.captions.set_preload(Some(warm));

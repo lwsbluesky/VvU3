@@ -71,7 +71,7 @@ fn place(video: isize, r: &Rect, visible: bool, overlays: &[Option<Rect>]) {
         );
         let mut region: windows_sys::Win32::Graphics::Gdi::HRGN = std::ptr::null_mut();
         for overlay in overlays.iter().flatten().filter(|_| visible) {
-            // Cut separate holes for controls, programme reminders and the favourite button.
+            // Keep WebView controls and notifications above native video.
             let left = overlay.x.saturating_sub(r.x).clamp(0, width);
             let top = overlay.y.saturating_sub(r.y).clamp(0, height);
             let right = left.max(
@@ -291,6 +291,8 @@ pub fn layout_videos(
     overlay: Option<Rect>,
     notice: Option<Rect>,
     close_button: Option<Rect>,
+    recording_notice: Option<Rect>,
+    recording_badge: Option<Rect>,
 ) -> Result<bool, String> {
     #[cfg(windows)]
     if !visible {
@@ -314,7 +316,13 @@ pub fn layout_videos(
             panes.iter().map(|p| p.video).collect::<Vec<_>>(),
         )
     };
-    let overlays = [overlay, notice, close_button];
+    let overlays = [
+        overlay,
+        notice,
+        close_button,
+        recording_notice,
+        recording_badge,
+    ];
     if let Some(r) = rects.first_mut() {
         if fit_client.unwrap_or(false) {
             if let Ok(size) = window.inner_size() {
