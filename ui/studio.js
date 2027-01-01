@@ -502,14 +502,26 @@ function updateTargetOptions(){
   const skip=$('setting-skip_target_language');
   skip.disabled=auto||!translationSwitch.checked;
   $('target-hint').textContent=auto?'选择固定的目标语言后，可跳过同语种频道。'
-    :'优先查看音轨语言，其次参考频道名称和原声语言设置。无法判断时仍会尝试识别。跳过时保留节目自带的文字字幕。';
+    :'优先查看音轨语言，其次参考频道名称和原声语言设置。无法判断时仍会尝试识别。跳过时仅双语模式显示节目自带的文字字幕。';
 }
 $('setting-target_language').onchange=updateTargetOptions;
 translationSwitch.onchange=updateTargetOptions;
+function subtitleStyleFields(prefix,label,color){
+  const id='setting-subtitle_'+prefix;
+  return '<div class="subtitle-style-row"><label>'+label+'字体<input id="'+id+'font" list="subtitle-fonts" maxlength="100" placeholder="默认字体" autocomplete="off" spellcheck="false"></label>'+
+    field(id+'size',label+'字号（12–72）','number',28)+field(id+'color',label+'颜色','color',color)+'</div>';
+}
 const appearance=document.createElement('section');appearance.innerHTML=[
- '<h3>字幕外观</h3><div class="settings-grid">',field('setting-subtitle_size','字号（12–72）','number',28),field('setting-subtitle_margin','上下安全边距（0–240）','number',30),field('setting-subtitle_color','译文颜色','color','#74e4cf'),field('setting-subtitle_original_color','原文颜色','color','#ffffff'),
- selectField('setting-subtitle_order','译文顺序',[['below','译文在原文下面'],['above','译文在原文上面'],['translation_only','只显示译文']]),selectField('setting-subtitle_align','水平对齐',[['center','居中'],['left','居左'],['right','居右']]),selectField('setting-subtitle_position','显示位置',[['bottom','从底部向上'],['center','固定居中'],['top','从顶部向下']]),'</div><div class="settings-grid">',
+ '<h3>字幕外观</h3>',
+ selectField('setting-subtitle_order','字幕显示',[['below','译文在原文下面'],['above','译文在原文上面'],['translation_only','只显示译文']]),
+ '<p class="muted" id="translation-only-hint" hidden>只显示译文时，请开启并配置 AI 字幕翻译。等待翻译、跳过或翻译失败时，画面不显示字幕。</p>',
+ '<datalist id="subtitle-fonts"><option value="Microsoft YaHei">微软雅黑</option><option value="SimSun">宋体</option><option value="SimHei">黑体</option><option value="KaiTi">楷体</option><option value="FangSong">仿宋</option><option value="DengXian">等线</option><option>Arial</option><option>Segoe UI</option><option>Times New Roman</option><option>Consolas</option></datalist>',
+ subtitleStyleFields('original_','原文','#ffffff'),subtitleStyleFields('','译文','#74e4cf'),
+ '<p class="muted">可从列表选择字体，或输入电脑上已安装的字体名称。留空使用默认字体。</p>',
+ '<div class="settings-grid">',
+ selectField('setting-subtitle_align','水平对齐',[['center','居中'],['left','居左'],['right','居右']]),selectField('setting-subtitle_position','显示位置',[['bottom','从底部向上'],['center','固定居中'],['top','从顶部向下']]),
  field('setting-subtitle_height','字幕中心线（画面 %）','number',20),field('setting-subtitle_width','字幕宽度（画面 %）','number',90),'</div>',
+ field('setting-subtitle_margin','上下安全边距（0–240）','number',30),
  '<p class="muted">高度和宽度可填 1–100。选“从底部向上”并填 40%，双语字幕就居中显示在距底边 40% 的线上。靠近边缘时自动避让，长字幕按宽度换行。</p>',
  '<div class="subtitle-preview" aria-label="字幕位置预览"><div id="preview-region"><span id="preview-original">Hello, VVU3!</span><span id="preview-translation">你好，VVU3！</span></div></div>',
  checkField('setting-record_captions','自动保存字幕原文与译文到本地'),'<p class="muted">本地记录使用当前 Windows 用户加密保护。可在“文字记录”中查看和导出；导出的 TXT 是普通文本。</p>',
@@ -519,7 +531,21 @@ const form=$('settings-form');form.insertBefore(appearance,$('settings-save'));
 const providerLabel=document.createElement('label');providerLabel.innerHTML=selectField('setting-ai_provider','翻译服务',[['custom','自定义兼容服务'],['deepseek','DeepSeek'],['openai','OpenAI'],['siliconflow','硅基流动']]);form.insertBefore(providerLabel,$('setting-ai_endpoint').parentElement);
 const asrTest=document.createElement('button');asrTest.type='button';asrTest.className='outline full';asrTest.id='asr-test';asrTest.textContent='测试语音识别连接';$('recognition-options').after(asrTest);const aiTest=document.createElement('button');aiTest.type='button';aiTest.className='outline full';aiTest.textContent='测试翻译连接';aiTest.id='translation-test';$('setting-ai_key').parentElement.after(aiTest);
 for(const key of ['subtitle_height','subtitle_width'])Object.assign($('setting-'+key),{min:'1',max:'100',step:'1',required:true});
-const newSettingFields=['target_language','skip_target_language','subtitle_height','subtitle_width','asr_mode','offline_model','language_action','subtitle_size','subtitle_margin','subtitle_color','subtitle_original_color','subtitle_align','subtitle_position','subtitle_order','record_captions','theme','ai_provider'];settingFields.push(...newSettingFields);
+const styleFields=['font','original_font','size','original_size','color','original_color','align','position','order','height','width','margin'];
+settingFields.push('target_language','skip_target_language','asr_mode','offline_model','language_action',
+  ...styleFields.map(key=>'subtitle_'+key),'recording_dir','record_captions','theme','ai_provider');
+const recordingDirectory=$('setting-recording_dir');
+$('recording-browse').onclick=async function(){
+  this.disabled=true;
+  try{
+    const path=await call('choose_recording_directory');
+    if(path)recordingDirectory.value=path;
+  }catch(e){
+    $('settings-status').textContent=errorText(e);
+    $('settings-status').scrollIntoView({block:'nearest'});
+  }finally{this.disabled=false;}
+};
+$('recording-reset').onclick=()=>{recordingDirectory.value='';recordingDirectory.focus();};
 function updateRecognitionOptions(){
   const mode=$('setting-asr_mode').value;
   const missing=!$('setting-asr_endpoint').value.trim()||!$('setting-asr_model').value.trim();
@@ -536,6 +562,8 @@ for(const key of ['asr_endpoint','asr_model'])$('setting-'+key).oninput=updateRe
 const baseOpenSettings=openSettings;
 openSettings=async function(focusSpeech=false){
   settingsView=await baseOpenSettings();
+  recordingDirectory.placeholder=settingsView.default_recording_dir||'使用默认录像目录';
+  recordingDirectory.title='默认录像目录 '+recordingDirectory.placeholder;
   $('news-help').textContent='';
   for(const [lang] of modelLanguages)$('model-'+lang).value=settingsView.language_models?.[lang]||'';
   for(const b of [asrTest,aiTest])b.nextElementSibling.textContent='';
@@ -554,21 +582,25 @@ function updateSubtitlePreview(){
   const percent=key=>Math.min(100,Math.max(1,Number(value(key))||1));
   const w=percent('width'),h=percent('height'),align=value('align'),position=value('position');
   const a=$('preview-original'),b=$('preview-translation'),region=$('preview-region');
-  a.style.color=value('original_color');b.style.color=value('color');
   a.hidden=value('order')==='translation_only';b.style.order=value('order')==='above'?-1:1;
-  const lines=a.hidden?1:2;
-  const font=Math.min((Number(value('size'))||28)/7.2,w/4);
+  $('translation-only-hint').hidden=!a.hidden;
+  function styleLine(el,prefix){
+    const font=value(prefix+'font').trim();
+    const size=Math.min((Number(value(prefix+'size'))||28)/7.2,w/4);
+    Object.assign(el.style,{color:value(prefix+'color'),fontSize:size+'cqh',fontFamily:font?CSS.escape(font):''});
+    return el.hidden?0:size;
+  }
   const line=position==='top'?h:position==='center'?50:100-h;
-  const half=font*lines*1.1/2;
+  const half=(styleLine(a,'original_')+styleLine(b,''))*1.1/2;
   const edge=Math.min(50,half+Math.max(3,Number(value('margin'))||0)/7.2);
   const y=Math.max(edge,Math.min(100-edge,line));
   $('setting-subtitle_height').disabled=position==='center';
   Object.assign(region.style,{
     width:w+'%',height:(2*half)+'%',left:({left:0,center:(100-w)/2,right:100-w}[align]||0)+'%',
-    top:(y-half)+'%',textAlign:align,justifyContent:'center',fontSize:font+'cqh'
+    top:(y-half)+'%',textAlign:align,justifyContent:'center'
   });
 }
-for(const key of ['color','original_color','align','position','size','order','height','width','margin'])$('setting-subtitle_'+key).oninput=updateSubtitlePreview;
+for(const key of styleFields)$('setting-subtitle_'+key).oninput=updateSubtitlePreview;
 $('setting-ai_provider').onchange=()=>{const p=$('setting-ai_provider').value;const v={deepseek:['https://api.deepseek.com/chat/completions','deepseek-flash'],openai:['https://api.openai.com/v1/chat/completions','gpt-4.1-mini'],siliconflow:['https://api.siliconflow.cn/v1/chat/completions','deepseek-ai/DeepSeek-V3']}[p];if(v){$('setting-ai_endpoint').value=v[0];$('setting-ai_model').value=v[1];}$('setting-ai_key').value='';$('settings-status').textContent='已填入服务地址和模型示例。请填写对应服务的密钥；模型名可按账号可用列表修改。';};
 form.onsubmit=async e=>{
   e.preventDefault();
@@ -584,7 +616,9 @@ form.onsubmit=async e=>{
     const model=settings.language_models[settings.asr_language]||settings.offline_model;
     const needsModel=settings.asr_mode==='offline'&&!modelEntries.some(m=>m.id===model&&m.ready);
     const needsService=settings.asr_mode==='online'&&(!settings.asr_endpoint||!settings.asr_model);
-    const notice=needsModel?'设置已保存。原生字幕可直接使用；语音识别需要下载所选本机模型。'
+    const needsTranslation=settings.subtitle_order==='translation_only'&&(!settings.translate_subtitles||!settings.ai_endpoint||!settings.ai_model);
+    const notice=needsTranslation?'设置已保存。只显示译文时，请开启并配置 AI 字幕翻译。'
+      :needsModel?'设置已保存。原生字幕可直接使用；语音识别需要下载所选本机模型。'
       :needsService?'设置已保存。原生字幕可直接使用；语音识别需要配置识别服务。':'设置已保存';
     $('settings-status').textContent=notice;closeDialog('settings-dialog');message(notice);
     if(logosChanged){clearLogoImages();void attempt(loadCatalog);}

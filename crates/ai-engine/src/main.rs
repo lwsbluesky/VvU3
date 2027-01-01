@@ -259,7 +259,7 @@ fn execute(job: &AiRequest, context: Option<&translation::Previous>) -> Result<S
                 data["choices"][0]["finish_reason"].as_str(),
                 Some("length" | "content_filter")
             ) {
-                return Err("译文不完整，已保留原文".into());
+                return Err("译文不完整".into());
             }
             let reply = data["choices"][0]["message"]["content"]
                 .as_str()

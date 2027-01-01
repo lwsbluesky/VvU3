@@ -616,10 +616,9 @@ fn control(
         return Err("播放会话已更换".into());
     }
     if action == "record-start" || action == "record-stop" {
-        let dir = m.dir.join("recordings");
         let player = m.player.as_mut().ok_or("请先播放频道或视频")?;
         if action == "record-start" {
-            player.start_recording(&dir)?;
+            player.start_recording(&state.features.recording_directory()?)?;
         } else {
             player.finish_recording();
         }
@@ -643,9 +642,19 @@ fn control(
     }
     Ok(m.key)
 }
-#[tauri::command]
+#[tauri::command(async)]
+fn choose_recording_directory(state: State<'_, Shared>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title("选择录像目录");
+    if let Ok(dir) = state.features.recording_directory() {
+        if dir.is_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+    }
+    dialog.pick_folder()
+}
+#[tauri::command(async)]
 fn open_recordings(state: State<'_, Shared>) -> Result<(), String> {
-    let dir = state.features.dir.join("recordings");
+    let dir = state.features.recording_directory()?;
     fs::create_dir_all(&dir).map_err(|_| "无法打开录像目录")?;
     let windows = std::env::var_os("SystemRoot").ok_or("找不到系统目录")?;
     std::process::Command::new(PathBuf::from(windows).join("explorer.exe"))
@@ -939,6 +948,7 @@ fn main() {
             tune,
             open_media,
             control,
+            choose_recording_directory,
             open_recordings,
             viewport,
             fullscreen,

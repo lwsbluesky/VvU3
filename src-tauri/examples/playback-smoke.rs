@@ -80,20 +80,29 @@ fn run() -> Result<serde_json::Value, String> {
             ("right", "top", "right", 40, 30, true),
             ("left", "center", "left", 20, 35, true),
             ("center", "center", "center", 10, 50, false),
+            ("mixed", "center", "center", 50, 90, false),
+            ("only", "center", "center", 50, 90, false),
+            ("waiting", "center", "center", 50, 90, false),
         ] {
+            let mixed = name == "mixed";
             player.styled_subtitle(
                 if long {
                     "This is a longer subtitle for verifying real rendering in the player."
                 } else {
                     "Hello, VVU3!"
                 },
-                if long {
+                if name == "waiting" {
+                    ""
+                } else if long {
                     "这是一段比较长的字幕，用来测试自动换行和区域边界。"
                 } else {
                     "你好，VVU3！"
                 },
                 &features::Settings {
-                    subtitle_size: 32,
+                    subtitle_size: if mixed { 60 } else { 32 },
+                    subtitle_original_size: mixed.then_some(24),
+                    subtitle_original_font: "Arial".into(),
+                    subtitle_font: "Microsoft YaHei".into(),
                     subtitle_margin: 30,
                     subtitle_height: height,
                     subtitle_width: width,
@@ -101,7 +110,12 @@ fn run() -> Result<serde_json::Value, String> {
                     subtitle_position: pos.into(),
                     subtitle_original_color: "#ffffff".into(),
                     subtitle_color: "#74e4cf".into(),
-                    subtitle_order: "below".into(),
+                    subtitle_order: if matches!(name, "only" | "waiting") {
+                        "translation_only"
+                    } else {
+                        "below"
+                    }
+                    .into(),
                 },
             )?;
             for _ in 0..15 {
@@ -133,6 +147,7 @@ fn run() -> Result<serde_json::Value, String> {
                 subtitle_original_color: "#ffffff".into(),
                 subtitle_color: "#74e4cf".into(),
                 subtitle_order: "below".into(),
+                ..Default::default()
             },
         )?;
     }

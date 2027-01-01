@@ -422,6 +422,10 @@ impl Player {
     ) -> Result<(), String> {
         let width = self.caption_canvas();
         let display = crate::subtitle_layout::render(width, original, translation, s);
+        if display.is_empty() {
+            self.clear_subtitle();
+            return Ok(());
+        }
         // show-text uses mpv's private script resolution, not the viewport.
         // A dedicated overlay gives libass the exact coordinates we computed.
         self.command(&[

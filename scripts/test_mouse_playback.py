@@ -226,8 +226,12 @@ def exercise(page, srv, gate):
     until('select first',lambda:selected(host))
     print('PASS native single clicks switch audible pane without swapping positions')
     mouse(second,True)
-    until('first double click should enlarge only',lambda:hosts()==[second] and selected(second) and js('zoomed && !cinema'))
-    assert bounds(second)[2]-bounds(second)[0] > positions[second][2]-positions[second][0]
+    # The WebView sets zoomed before the native layout request completes.
+    def enlarged():
+        left, _, right, _ = bounds(second)
+        return (right-left > positions[second][2]-positions[second][0] and
+                hosts()==[second] and selected(second) and js('zoomed && !cinema'))
+    until('first double click should enlarge only', enlarged)
     mouse(second,True)
     until('second double click fullscreen',lambda:cmd('window_mode')['fullscreen'] and js('cinema') and bounds(second)==bounds(main))
     assert hosts()==[second]

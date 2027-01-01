@@ -1,6 +1,7 @@
 """Language routing and percentage layout in the real, isolated Windows app."""
 import json
 import subprocess
+import threading
 import time
 from regression_desktop import Fixture, app, invoke, portable, station, wait
 
@@ -21,7 +22,8 @@ class Service(Fixture):
             assert self.path == '/translate' and b'RIFF' not in data
             messages = json.loads(data)['messages']
             self.server.prompts.append(messages[0]['content'])
-            result = {'choices': [{'message': {'content': 'Hello everyone'}}]}
+            self.server.allow_translation.wait(4)
+            result = {'choices': [{'message': {'content': self.server.answer}}]}
         self.reply(json.dumps(result).encode(), 'application/json')
 
 
@@ -29,6 +31,9 @@ def run():
     with portable() as folder, station(folder, speech=True) as server:
         server.RequestHandlerClass = Service
         server.media, server.prompts = {}, []
+        server.answer = 'Hello everyone'
+        server.allow_translation = threading.Event()
+        server.allow_translation.set()
         (folder/'intro.srt').write_text('1\n00:00:00,100 --> 00:00:17,500\nBonjour tout le monde\n', encoding='utf8')
         for name, language in [('foreign', 'fra'), ('same', 'eng')]:
             file = name+'.mkv'
@@ -60,16 +65,31 @@ def run():
                 const input=(key,value)=>{const el=$('setting-'+key);el.value=value;el.dispatchEvent(new Event('input'));el.dispatchEvent(new Event('change'));};
                 input('target_language','zh');$('setting-skip_target_language').click();
                 input('subtitle_height',40);input('subtitle_width',60);
+                input('subtitle_original_font','Arial');input('subtitle_font','Microsoft YaHei');
+                input('subtitle_original_size',21);input('subtitle_size',42);
+                input('subtitle_original_color','#ff0000');input('subtitle_color','#00ff00');
                 input('ai_endpoint',base+'/translate');input('ai_model','fixture');
             }''',server.base)
             dims=js('''(()=>{const r=$('preview-region'),p=r.parentElement.getBoundingClientRect(),b=r.getBoundingClientRect();return [b.width/p.width,(b.top+b.height/2-p.top)/p.height,(b.left-p.left)/p.width]})()''')
             assert all(abs(a-b)<.002 for a,b in zip(dims,[.6,.6,.2])),dims
+            assert js('''(()=>{
+                const a=getComputedStyle($('preview-original')),b=getComputedStyle($('preview-translation'));
+                return a.fontFamily.includes('Arial') && b.fontFamily.includes('Microsoft YaHei')
+                    && Math.abs(parseFloat(a.fontSize)*2-parseFloat(b.fontSize))<.1
+                    && a.color==='rgb(255, 0, 0)' && b.color==='rgb(0, 255, 0)';
+            })()''')
             js("$('settings-save').click()")
             wait(lambda:js("!$('settings-dialog').open"))
             settings=cmd('get_settings')
             assert settings['target_language']=='zh' and settings['skip_target_language']
             assert settings['subtitle_width']==60 and settings['subtitle_height']==40
-            for bad in [dict(subtitle_width=0),dict(subtitle_height=101),dict(target_language='unlisted')]:
+            styles = dict(subtitle_original_font='Arial', subtitle_font='Microsoft YaHei',
+                          subtitle_original_size=21, subtitle_size=42,
+                          subtitle_original_color='#ff0000', subtitle_color='#00ff00')
+            assert styles.items() <= settings.items()
+            for bad in [dict(subtitle_width=0),dict(subtitle_height=101),dict(target_language='unlisted'),
+                        dict(subtitle_original_size=11),dict(subtitle_font=r'Arial\fs10'),
+                        dict(subtitle_original_font='bad}'),dict(subtitle_original_color='red')]:
                 try: save(**bad)
                 except ValueError: pass
                 else: raise AssertionError('accepted out-of-range caption settings')
@@ -89,6 +109,22 @@ def run():
             wait(lambda:view()['translation']=='Hello everyone')
             assert len(server.prompts)==1 and 'into English only' in server.prompts[0]
             print('PASS no model or capture for same-language station; track overrides name; native text preserved; fixed target used', flush=True)
+            server.allow_translation.clear()
+            save(subtitle_order='translation_only', record_captions=True)
+            wait(lambda: len(server.prompts)==2 and view()['status']=='正在翻译…')
+            js('poll(true)')
+            assert not view()['original'] and not view()['translation']
+            assert js("![$('caption-summary'),$('caption-detail')].some(e=>e.textContent.includes('Bonjour'))")
+            server.allow_translation.set()
+            wait(lambda:view()['translation']=='Hello everyone')
+            assert not view()['original'] and cmd('get_journal')[0]['original']=='Bonjour tout le monde'
+            server.answer = 'Bonjour tout le monde'
+            save(subtitle_align='left')
+            wait(lambda:view()['translation_error'])
+            assert not view()['original'] and not view()['translation']
+            assert '保留原文' not in view()['status']
+            server.answer = 'Hello everyone'
+            print('PASS translation-only waits without exposing native text, accepts a late reply, preserves the journal and hides failed translations', flush=True)
             save(asr_mode='online', asr_endpoint=server.base+'/asr', asr_model='fixture')
             play('CNN')
             assert view()['source']=='skipped'
@@ -96,7 +132,7 @@ def run():
             assert '/asr' not in server.calls
             play('Test')
             wait(lambda:view()['translation']=='Hello everyone',14)
-            assert '/asr' in server.calls
+            assert '/asr' in server.calls and not view()['original']
             save(target_language='fr')
             wait(lambda:view()['source']=='skipped',14)
             count=len(server.calls); time.sleep(4.6)
@@ -107,6 +143,7 @@ def run():
             js("action('stop')")
         with app(folder) as page:
             saved=invoke(page,'get_settings')
+            assert styles.items() <= saved.items() and saved['subtitle_order']=='translation_only'
             assert saved['subtitle_height']==40 and saved['subtitle_width']==60 and saved['target_language']=='en'
             print('PASS choices restored on restart',flush=True)
 

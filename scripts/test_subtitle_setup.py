@@ -112,8 +112,15 @@ def run():
         wait(lambda:not command('caption_status')['enabled'] and not js('captionStarting'))
         js('play(channels[0])');wait(lambda:js("lastStatus.playback.phase==='playing' && lastStatus.playback.position>.8"))
         assert not command('caption_status')['enabled']
-        cfg.update(translate_subtitles=True);command('save_settings',settings=cfg)
+        cfg.update(translate_subtitles=True,subtitle_order='translation_only')
+        command('save_settings',settings=cfg)
         wait(lambda:command('caption_status')['enabled'])
+        def translated_only():
+            view=command('caption_status')
+            assert not view['original'] and not view['preview']
+            return view['source']=='offline' and view['translation']=='本地译文'
+        wait(translated_only,20)
+        print('PASS offline translation-only after enabling translation during playback',flush=True)
         print('PASS automatic captions, manual opt-out, next channel, journal-only toggle and settings on/off',flush=True)
     print('PASS playback lifecycle',flush=True)
 

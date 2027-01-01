@@ -236,6 +236,7 @@ function updateRecording(p){
   const badge=$('record-indicator'),hide=!on||!!pending;
   if(!hide)setText('record-indicator',elapsed);
   if(badge.hidden!==hide){badge.hidden=hide;refreshViewport();}
+  if(on&&!p.recording_message&&!$('record-notice').hidden)dismissRecordingNotice();
   if(p?.recording_message&&p.recording_message!==recordingNotice)recordingFeedback(p.recording_message);
   recordingNotice=p?.recording_message||'';
 }
@@ -259,7 +260,7 @@ $('record-open').onclick=$('recordings').onclick=()=>attempt(()=>call('open_reco
 function diagnosticRow(label,value){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=String(value??'—');$('diagnostics').append(dt,dd);}
 function renderDiagnostics(data) {
   const p=data.playback||{};$('diagnostics').replaceChildren();
-  [['应用版本','2.0.6 · 开发预览'],['播放状态',p.phase||'内核不可用'],['会话代次',`${data.session.generation} / epoch ${data.session.epoch}`],['取流方式',p.transport||'—'],['视频编码',p.codec||'—'],['分辨率',p.width?`${p.width} × ${p.height}`:'—'],['实际硬解',p.hwdec||'尚无信息'],['解码丢帧',p.dropped??'—'],['媒体位置',time(p.position)],['数据模式',data.portable?'便携（当前 Windows 用户保护）':'系统用户目录 · VvU3-V2'],['AI 进程',data.aiEnabled?'已启动':'未启动'],['错误',data.initialError||p.error||'无']].forEach(([a,b])=>diagnosticRow(a,b));
+  [['应用版本','2.0.7 · 开发预览'],['播放状态',p.phase||'内核不可用'],['会话代次',`${data.session.generation} / epoch ${data.session.epoch}`],['取流方式',p.transport||'—'],['视频编码',p.codec||'—'],['分辨率',p.width?`${p.width} × ${p.height}`:'—'],['实际硬解',p.hwdec||'尚无信息'],['解码丢帧',p.dropped??'—'],['媒体位置',time(p.position)],['数据模式',data.portable?'便携（当前 Windows 用户保护）':'系统用户目录 · VvU3-V2'],['AI 进程',data.aiEnabled?'已启动':'未启动'],['错误',data.initialError||p.error||'无']].forEach(([a,b])=>diagnosticRow(a,b));
 }
 function poll(fresh=false) {
   if(!invoke)return Promise.resolve();

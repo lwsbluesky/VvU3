@@ -184,7 +184,6 @@ impl Player {
                 track.interrupted = line;
             }
         }
-        let message = format!("正在准备录制 · {}", path.display());
         self.recorder = Recorder {
             active: Some(Capture {
                 token,
@@ -198,7 +197,7 @@ impl Player {
                 submitted: false,
                 complete: false,
             }),
-            message: Some(message),
+            message: None,
             failed: false,
         };
         self.advance_recording();
@@ -248,17 +247,12 @@ impl Player {
         }
         let capture = self.recorder.active.as_mut().unwrap();
         capture.submitted = true;
-        let what = if capture.from_edge {
-            "正在录制直播最新内容"
-        } else {
-            "录制中"
+        self.recorder.message = match (capture.from_edge, capture.previous_sid.is_some()) {
+            (true, true) => Some("正在录制直播最新内容，已暂停不兼容的字幕轨".into()),
+            (true, false) => Some("正在录制直播最新内容".into()),
+            (false, true) => Some("录制期间已暂停不兼容的字幕轨".into()),
+            (false, false) => None,
         };
-        let note = if capture.previous_sid.is_some() {
-            " · 已暂停不兼容的字幕轨"
-        } else {
-            ""
-        };
-        self.recorder.message = Some(format!("{what}{note} · {}", capture.path.display()));
         if !capture.from_edge {
             let _ = self.set("cache-secs", "2");
         }
@@ -336,7 +330,6 @@ impl Player {
             let _ = self.set("sid", &sid);
         }
         let _ = self.set("cache-secs", &capture.previous_cache);
-        let name = capture.path.display();
         self.recorder.message = Some(if empty {
             let _ = fs::remove_file(&capture.path);
             if self.recorder.failed {
@@ -345,9 +338,9 @@ impl Player {
                 "未录到完整画面，请等待视频关键帧后重试".into()
             }
         } else if self.recorder.failed || len < 1024 {
-            format!("录像可能不完整，请检查文件 {name}")
+            "录像可能不完整，请检查文件".into()
         } else {
-            format!("录像已保存 · {name}")
+            "录像已保存".into()
         });
     }
 }

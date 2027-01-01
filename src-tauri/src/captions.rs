@@ -21,6 +21,9 @@ use vvu3_core::{translation::isolated_that, AiRequest, SessionKey};
 #[derive(Clone, Default, Serialize)]
 pub struct CaptionView {
     pub enabled: bool,
+    // Translation-only cues have no visible original while waiting for a reply.
+    #[serde(skip)]
+    has_cue: bool,
     pub preview: bool,
     pub original: String,
     pub translation: String,
@@ -595,28 +598,44 @@ impl Session {
             if cue.id < view.sequence
                 || (cue.native
                     && translated.is_some()
-                    && (view.sequence != cue.id || view.original.is_empty()))
+                    && (view.sequence != cue.id || !view.has_cue))
             {
                 return;
             }
             let translation = translated.and_then(Result::ok).unwrap_or("");
+            let only = self.settings.subtitle_order == "translation_only";
+            let original = if only { "" } else { &cue.text };
             if player
-                .styled_subtitle(&cue.text, translation, &self.settings)
+                .styled_subtitle(original, translation, &self.settings)
                 .is_err()
             {
                 view.status = "字幕绘制失败，请检查字幕样式".into();
                 return;
             }
             view.preview = preview;
+            view.has_cue = true;
             view.sequence = cue.id;
             view.media_start = cue.start;
             view.media_end = cue.end;
-            view.original = cue.text.clone();
+            view.original = original.into();
             view.translation = translation.into();
             view.status = match translated {
                 _ if preview => "本机预览，等待完整语音…".into(),
-                Some(Err(e)) => format!("已保留原文；翻译未完成：{e}"),
-                None if self.translate_cue(&cue.text) => "已显示原文，正在翻译…".into(),
+                Some(Err(e)) => format!("翻译未完成：{e}"),
+                None if only && self.skip.is_some() => "同语种已跳过翻译".into(),
+                None if only && !self.settings.translate_subtitles => {
+                    "只显示译文，请开启 AI 字幕翻译".into()
+                }
+                None if self.settings.translate_subtitles && !self.settings.translation_ready() => {
+                    "请配置文字翻译服务".into()
+                }
+                None if self.translate_cue(&cue.text) => if only {
+                    "正在翻译…"
+                } else {
+                    "已显示原文，正在翻译…"
+                }
+                .into(),
+                None if only => "等待译文…".into(),
                 _ => "实时字幕已更新".into(),
             };
         });
@@ -630,12 +649,6 @@ impl Session {
                 self.record(&skipped, "");
             }
         } else {
-            if self.settings.translate_subtitles
-                && !self.settings.translation_ready()
-                && cue.text.chars().any(char::is_alphabetic)
-            {
-                self.status("已显示原文；请配置文字翻译服务".into());
-            }
             self.record(&cue, "");
         }
     }
@@ -650,6 +663,7 @@ impl Session {
             player.clear_subtitle();
         }
         self.state.captions.update(self.token, |v| {
+            v.has_cue = false;
             v.preview = false;
             v.media_start = None;
             v.original.clear();
@@ -933,6 +947,7 @@ impl Session {
             // language decision when a target language can suppress speech.
             let preview = sense
                 && !native
+                && self.settings.subtitle_order != "translation_only"
                 && self.settings.skip_target().is_none()
                 && !retry_at_clock
                 && asr.running.is_none()

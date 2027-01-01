@@ -39,12 +39,13 @@ def installed_recording(folder):
         js("$('record-video').click()")
         wait(lambda: invoke(page, 'status')['playback']['recording_seconds'] >= 3)
         recordings = list((profile/'VvU3-V2/recordings').glob('*.mkv'))
-        assert len(recordings) == 1 and str(recordings[0]) in js("$('record-message').textContent")
+        assert len(recordings) == 1 and js("$('record-notice').hidden")
+        assert invoke(page, 'get_settings')['default_recording_dir'] == str(recordings[0].parent)
         js("action('stop')")
         wait(lambda: not invoke(page, 'status')['playback']['recording'])
         check_file(recordings[0], minimum=2, maximum=9)
         assert not (folder/'data').exists()
-        print('PASS: installed recording path matches the saved video', flush=True)
+        print('PASS: installed default directory matches the saved video without a path prompt', flush=True)
 
 
 def main():

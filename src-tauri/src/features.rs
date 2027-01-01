@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
@@ -40,7 +40,11 @@ pub struct Settings {
     pub offline_model: String,
     pub language_models: std::collections::BTreeMap<String, String>,
     pub language_action: String,
+    pub subtitle_font: String,
+    pub subtitle_original_font: String,
     pub subtitle_size: u32,
+    // Older settings used subtitle_size for both languages.
+    pub subtitle_original_size: Option<u32>,
     pub subtitle_margin: u32,
     pub subtitle_height: u32,
     pub subtitle_width: u32,
@@ -50,6 +54,7 @@ pub struct Settings {
     pub subtitle_position: String,
     pub subtitle_order: String,
     pub record_captions: bool,
+    pub recording_dir: String,
     pub theme: String,
     pub ai_provider: String,
 }
@@ -74,7 +79,10 @@ impl Default for Settings {
             offline_model: "base".into(),
             language_models: Default::default(),
             language_action: "prompt".into(),
+            subtitle_font: String::new(),
+            subtitle_original_font: String::new(),
             subtitle_size: 28,
+            subtitle_original_size: None,
             subtitle_margin: 30,
             subtitle_height: 20,
             subtitle_width: 90,
@@ -84,9 +92,32 @@ impl Default for Settings {
             subtitle_position: "bottom".into(),
             subtitle_order: "below".into(),
             record_captions: false,
+            recording_dir: String::new(),
             theme: "dark".into(),
             ai_provider: "custom".into(),
         }
+    }
+}
+#[test]
+fn recording_path_follows_the_data_directory_until_overridden() {
+    let data = std::env::temp_dir();
+    let mut settings: Settings = serde_json::from_str("{}").unwrap();
+    assert_eq!(
+        settings.recording_directory(&data).unwrap(),
+        data.join("recordings")
+    );
+    let custom = data.join("自选 录像");
+    settings.recording_dir = custom.to_string_lossy().into_owned();
+    assert_eq!(settings.recording_directory(&data).unwrap(), custom);
+    for bad in [
+        "../foo",
+        "C:relative",
+        "file:///foo",
+        "D:\\bad\0name",
+        r"\\.\PhysicalDrive0",
+    ] {
+        settings.recording_dir = bad.into();
+        assert!(settings.recording_directory(&data).is_err());
     }
 }
 #[test]
@@ -99,6 +130,23 @@ fn missing_theme_defaults_to_dark_but_saved_choices_survive() {
     }
 }
 impl Settings {
+    fn recording_directory(&self, data_dir: &Path) -> Result<PathBuf, String> {
+        let dir = self.recording_dir.trim();
+        if dir.is_empty() {
+            return Ok(data_dir.join("recordings"));
+        }
+        let path = Path::new(dir);
+        if !path.is_absolute()
+            || dir
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '*' | '?'))
+            || dir.replace('/', "\\").starts_with(r"\\.\")
+        {
+            return Err("请选择录像目录或输入完整的文件夹路径".into());
+        }
+        Ok(path.to_owned())
+    }
+
     pub fn translation_ready(&self) -> bool {
         self.translate_subtitles
             && !self.ai_endpoint.trim().is_empty()
@@ -116,11 +164,21 @@ pub struct Features {
     logos: crate::logos::Cache,
 }
 impl Features {
+    pub fn recording_directory(&self) -> Result<PathBuf, String> {
+        self.settings
+            .lock()
+            .map_err(|_| "设置不可用")?
+            .recording_directory(&self.dir)
+    }
+
     pub fn load(dir: PathBuf, source_id: String) -> Result<Self, String> {
         // The guide cache can be tens of megabytes. Keep startup limited to settings and
         // let the first UI frame render while the encrypted cache is decoded in the background.
         let guide_ready = !dir.join("guide.json").exists();
         let mut settings: Settings = storage::load_value(&dir, "settings.json")?;
+        settings
+            .subtitle_original_size
+            .get_or_insert(settings.subtitle_size);
         settings.migrate_speech();
         Ok(Self {
             guide_epoch: AtomicU64::new(0),
@@ -214,6 +272,7 @@ pub fn validate_endpoint(value: &str) -> Result<(), String> {
 pub fn get_settings(state: State<'_, Shared>) -> Result<serde_json::Value, String> {
     let settings = state.features.settings.lock().map_err(|_| "设置不可用")?;
     let mut value = serde_json::to_value(&*settings).map_err(|_| "读取设置失败")?;
+    value["default_recording_dir"] = serde_json::json!(state.features.dir.join("recordings"));
     value["asr_key_set"] = (!settings.asr_key.is_empty()).into();
     value["ai_key_set"] = (!settings.ai_key.is_empty()).into();
     value["asr_key"] = "".into();
@@ -223,8 +282,12 @@ pub fn get_settings(state: State<'_, Shared>) -> Result<serde_json::Value, Strin
 #[tauri::command(async)]
 pub fn save_settings(state: State<'_, Shared>, mut settings: Settings) -> Result<(), String> {
     settings.normalize_language();
+    let original_size = *settings
+        .subtitle_original_size
+        .get_or_insert(settings.subtitle_size);
     if !["online", "offline"].contains(&settings.asr_mode.as_str())
         || !(12..=72).contains(&settings.subtitle_size)
+        || !(12..=72).contains(&original_size)
         || settings.subtitle_margin > 240
         || !(1..=100).contains(&settings.subtitle_height)
         || !(1..=100).contains(&settings.subtitle_width)
@@ -236,6 +299,11 @@ pub fn save_settings(state: State<'_, Shared>, mut settings: Settings) -> Result
         || !["prompt", "auto", "dismiss", "off"].contains(&settings.language_action.as_str())
     {
         return Err("字幕设置超出范围".into());
+    }
+    for font in [&settings.subtitle_font, &settings.subtitle_original_font] {
+        if !crate::subtitle_layout::valid_font(font) {
+            return Err("请填写有效的字幕字体名称".into());
+        }
     }
     for c in [&settings.subtitle_color, &settings.subtitle_original_color] {
         if c.len() != 7
@@ -279,6 +347,18 @@ pub fn save_settings(state: State<'_, Shared>, mut settings: Settings) -> Result
     if !settings.logo_template.is_empty() {
         validate_http(&settings.logo_template.replace("{name}", "channel"))?;
     }
+    settings.recording_dir = settings.recording_dir.trim().to_owned();
+    let changed_dir = state
+        .features
+        .settings
+        .lock()
+        .map_err(|_| "设置不可用")?
+        .recording_dir
+        != settings.recording_dir;
+    if changed_dir && !settings.recording_dir.is_empty() {
+        let dir = settings.recording_directory(&state.features.dir)?;
+        fs::create_dir_all(dir).map_err(|_| "无法创建录像目录，请检查路径和写入权限")?;
+    }
     let mut worker = state
         .ai
         .try_lock()
@@ -288,8 +368,9 @@ pub fn save_settings(state: State<'_, Shared>, mut settings: Settings) -> Result
     settings.recognition_service()?;
     storage::save_value(&state.features.dir, "settings.json", &settings)?;
     let guide_changed = settings.epg_url != old.epg_url && !settings.epg_url.is_empty();
-    // Saving only the journal preference must not restart ASR or cancel a translation.
+    // Recording preferences must not restart ASR or cancel a translation.
     old.record_captions = settings.record_captions;
+    old.recording_dir.clone_from(&settings.recording_dir);
     let reconfigure = *old != settings;
     *old = settings;
     *worker = None;

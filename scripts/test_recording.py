@@ -39,7 +39,8 @@ def exercise(folder, server, page):
     command = lambda name, **args: invoke(page, name, **args)
     state = lambda: command('status')
     playing = lambda: js("videoReady() && !$('record-video').disabled")
-    path = folder/'data/recordings'
+    default = folder/'data/recordings'
+    path = folder/'自选 录像'/'节目'
     files = lambda: sorted(path.glob('*.mkv'))
     main = wait(lambda: windows(page.pid, 'Tauri Window'))[0]
 
@@ -59,6 +60,15 @@ def exercise(folder, server, page):
 
     wait(lambda: js("sourceData && !isLoading && performance.getEntriesByName('catalog-ready').length"))
     assert js("$('record-video').disabled")
+    cfg = command('get_settings')
+    assert cfg['recording_dir'] == '' and cfg['default_recording_dir'] == str(default)
+    for bad in ['relative', str(folder/'vvu3.exe')]:
+        expect_error(lambda: command('save_settings', settings={**cfg, 'recording_dir': bad}), '录像目录')
+    js("openSettings()")
+    assert js("$('setting-recording_dir').placeholder") == str(default)
+    js("dir=>{$('setting-recording_dir').value=dir;$('settings-save').click()}", str(path))
+    wait(lambda: js("!$('settings-dialog').open"))
+    assert command('get_settings')['recording_dir'] == str(path) and path.is_dir()
     playlist = f'A,{server.base}/a.m3u8\nB,{server.base}/b.m3u8\nC,{server.base}/subtitled.mp4'
     assert command('import_text', text=playlist+f'\nD,{server.base}/ch0.m3u8') == 4
     js('sourceAdded(4).then(()=>play(channels[0]))')
@@ -76,8 +86,9 @@ def exercise(folder, server, page):
     wait(lambda: js("['record-video','view-record'].every(id=>$(id).getAttribute('aria-pressed')==='true')"))
     expect_error(lambda: command('control', session=session, action='record-start', value=0), '正在录制')
     assert len(files()) == 1
-    wait(lambda: js("!$('record-indicator').hidden && !$('record-notice').hidden"))
-    assert str(files()[0]) in js("$('record-message').textContent")
+    wait(lambda: js("!$('record-indicator').hidden"))
+    assert js("$('record-notice').hidden") and not state()['playback']['recording_message']
+    assert not default.exists()
     assert js("""(()=>{
         const badge=$('record-indicator'),r=badge.getBoundingClientRect(),v=primarySlot.getBoundingClientRect();
         return r.top>=v.top && r.top<v.top+30 && v.right-r.right<30 &&
@@ -88,15 +99,17 @@ def exercise(folder, server, page):
     assert len(server.requests) == opens
     js("toggleFullscreen().then(()=>revealViewControls())")
     wait(lambda: js("cinema && $('view-record').offsetWidth>0"))
-    wait(lambda: exposed('record-indicator') and exposed('record-open'))
-    js("$('record-dismiss').click();hideViewControls()")
+    wait(lambda: exposed('record-indicator'))
+    js("hideViewControls()")
     assert js("$('record-notice').hidden && !$('record-indicator').hidden")
     wait(lambda: exposed('record-indicator'))
     js("revealViewControls()")
     js("$('view-record').click()")
     wait(lambda: js("!recordingBusy && $('recordings').title.includes('录像已保存')"))
     assert js("$('record-indicator').hidden && !$('record-notice').hidden")
-    assert str(files()[0]) in js("$('record-message').textContent")
+    assert js("$('record-message').textContent") == '录像已保存'
+    assert str(path) not in js("$('recordings').title")
+    wait(lambda: exposed('record-open'))
     js('toggleFullscreen()')
     assert state()['session'] == session and not state()['playback']['recording']
     first = files()[0]
@@ -106,6 +119,7 @@ def exercise(folder, server, page):
     page.send('Input.dispatchKeyEvent', type='keyDown', key='r', code='KeyR', windowsVirtualKeyCode=82)
     page.send('Input.dispatchKeyEvent', type='keyUp', key='r', code='KeyR', windowsVirtualKeyCode=82)
     wait(lambda: state()['playback']['recording_seconds'] >= 2)
+    assert js("$('record-notice').hidden")
     js('play(channels[1])')
     wait(playing)
     assert not state()['playback']['recording']
@@ -141,6 +155,7 @@ def exercise(folder, server, page):
     js("toggleRecording()")
     wait(lambda: js("!$('record-indicator').hidden"))
     assert '字幕轨' in js("$('record-message').textContent")
+    assert str(path) not in js("$('record-message').textContent")
     wait(lambda: state()['playback']['recording_seconds'] >= 2)
     js("toggleRecording()")
     wait(lambda: not state()['playback']['recording'])
@@ -166,8 +181,8 @@ def exercise(folder, server, page):
     js("$('float-window').click()")
     wait(lambda: js('floating && !windowBusy'))
     js("revealViewControls();$('view-record').click()")
-    wait(lambda: js("!$('record-indicator').hidden && !$('record-notice').hidden"))
-    wait(lambda: exposed('record-indicator') and exposed('record-open'))
+    wait(lambda: js("!$('record-indicator').hidden && $('record-notice').hidden"))
+    wait(lambda: exposed('record-indicator'))
     wait(lambda: state()['playback']['recording_seconds'] >= 2)
     js("void call('close_player')")
     wait(lambda: not u.IsWindow(main))
@@ -189,3 +204,15 @@ if __name__ == '__main__':
         server.RequestHandlerClass = RecordingStation
         with app(folder) as page:
             exercise(folder, server, page)
+        with app(folder) as page:
+            wait(lambda: page.evaluate("!document.body.classList.contains('booting')"))
+            page.evaluate('openSettings()')
+            page.evaluate("$('recording-browse').click()")
+            picker = wait(lambda: windows(page.pid, '#32770'))[0]
+            assert u.PostMessageW(picker, 0x0010, 0, 0)  # WM_CLOSE cancels the native folder dialog.
+            wait(lambda: page.evaluate("!$('recording-browse').disabled"))
+            assert page.evaluate("$('setting-recording_dir').value") == str(folder/'自选 录像'/'节目')
+            page.evaluate("$('recording-reset').click();$('settings-save').click()")
+            wait(lambda: page.evaluate("!$('settings-dialog').open"))
+            assert invoke(page, 'get_settings')['recording_dir'] == ''
+            print('PASS custom recording directory restored on restart, preserved on cancel and reset to default')

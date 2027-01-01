@@ -80,6 +80,20 @@ fn color(hex: &str) -> String {
     format!("{}{}{}", &h[4..6], &h[2..4], &h[0..2])
 }
 
+pub fn valid_font(name: &str) -> bool {
+    name.chars().count() <= 100
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | '{' | '}' | '"'))
+}
+
+struct Block<'a> {
+    text: String,
+    font: &'a str,
+    size: u32,
+    bgr: String,
+}
+
 pub fn render(canvas: u32, original: &str, translation: &str, s: &Settings) -> String {
     let w = (canvas * s.subtitle_width.clamp(1, 100) / 100).max(1);
     let x = match s.subtitle_align.as_str() {
@@ -89,39 +103,61 @@ pub fn render(canvas: u32, original: &str, translation: &str, s: &Settings) -> S
     };
     let pad = 3.min(w / 5);
     let mut blocks = Vec::new();
-    if !original.is_empty() && (translation.is_empty() || s.subtitle_order != "translation_only") {
-        blocks.push((clean(original), color(&s.subtitle_original_color)));
+    if !original.trim().is_empty() && s.subtitle_order != "translation_only" {
+        blocks.push(Block {
+            text: clean(original),
+            font: &s.subtitle_original_font,
+            size: s
+                .subtitle_original_size
+                .unwrap_or(s.subtitle_size)
+                .clamp(1, 72),
+            bgr: color(&s.subtitle_original_color),
+        });
     }
-    if !translation.is_empty() {
-        blocks.push((clean(translation), color(&s.subtitle_color)));
+    if !translation.trim().is_empty() {
+        blocks.push(Block {
+            text: clean(translation),
+            font: &s.subtitle_font,
+            size: s.subtitle_size.clamp(1, 72),
+            bgr: color(&s.subtitle_color),
+        });
     }
+    let Some(largest) = blocks.iter().map(|b| b.size).max() else {
+        return String::new();
+    };
     if s.subtitle_order == "above" {
         blocks.reverse();
     }
-    // Fit both languages together, giving the requested font priority over
-    // excess edge padding. The final clip is a guard for unusual fallback fonts.
-    let layout = |size: u32| {
-        let limit = (w - 2 * pad) * 100 / size;
+    // Wrap each language at its own size. Scale both proportionally only
+    // when the combined block would overflow the canvas.
+    let layout = |max_size: u32| {
         blocks
             .iter()
-            .map(|(t, _)| wrap(t, limit))
+            .map(|b| {
+                let size = ((b.size * max_size + largest / 2) / largest).max(1);
+                (size, wrap(&b.text, (w - 2 * pad) * 100 / size))
+            })
             .collect::<Vec<_>>()
     };
-    let text_height = |size: u32, lines: &[Vec<String>]| {
-        (lines.iter().map(Vec::len).sum::<usize>() as u32 * size * 11).div_ceil(10)
+    let text_height = |lines: &[(u32, Vec<String>)]| {
+        (lines
+            .iter()
+            .map(|(size, rows)| rows.len() as u32 * size)
+            .sum::<u32>()
+            * 11)
+            .div_ceil(10)
     };
-    let (mut lo, mut hi) = (1, s.subtitle_size.clamp(1, 72).min(w - 2 * pad));
+    let (mut lo, mut hi) = (1, largest.min(w - 2 * pad));
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if text_height(mid, &layout(mid)) <= HEIGHT - 2 * pad {
+        if text_height(&layout(mid)) <= HEIGHT - 2 * pad {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    let size = lo;
-    let lines = layout(size);
-    let half = text_height(size, &lines).div_ceil(2);
+    let lines = layout(lo);
+    let half = text_height(&lines).div_ceil(2);
     let edge = (half + s.subtitle_margin.max(pad)).min(HEIGHT / 2);
     let py = line_y(s).clamp(edge, HEIGHT - edge);
     let (anchor, px) = match s.subtitle_align.as_str() {
@@ -132,11 +168,23 @@ pub fn render(canvas: u32, original: &str, translation: &str, s: &Settings) -> S
     let content = blocks
         .iter()
         .zip(lines)
-        .map(|((_, bgr), lines)| format!(r"{{\1c&H{bgr}&}}{}", lines.join(r"\N")))
+        .map(|(b, (size, lines))| {
+            // An empty \fn restores the default after a custom first line.
+            let font = if valid_font(b.font) {
+                b.font.trim()
+            } else {
+                ""
+            };
+            format!(
+                r"{{\fn{font}\fs{size}\1c&H{}&}}{}",
+                b.bgr,
+                lines.join(r"\N")
+            )
+        })
         .collect::<Vec<_>>()
         .join(r"\N");
     format!(
-        r"{{\an{anchor}\pos({px},{py})\q2\fs{size}\clip({x},0,{},{HEIGHT})}}{content}",
+        r"{{\an{anchor}\pos({px},{py})\q2\clip({x},0,{},{HEIGHT})}}{content}",
         x + w
     )
 }
@@ -155,7 +203,7 @@ mod tests {
         for (original, translation) in [("One", ""), ("First\nSecond", "双语字幕")] {
             let a = render(canvas_width(16. / 9.), original, translation, &s);
             assert!(
-                a.starts_with(r"{\an5\pos(640,432)\q2\fs32\clip(256,0,1024,720)}"),
+                a.starts_with(r"{\an5\pos(640,432)\q2\clip(256,0,1024,720)}"),
                 "{a}"
             );
         }
@@ -177,7 +225,7 @@ mod tests {
         };
         let a = render(1280, r"{\an7}$", "原文", &s);
         assert!(
-            a.starts_with(r"{\an5\pos(640,610)\q2\fs72\clip(320,0,960,720)}"),
+            a.starts_with(r"{\an5\pos(640,610)\q2\clip(320,0,960,720)}"),
             "{a}"
         );
         assert!(a.contains(r"｛＼an7｝$\N"));
@@ -187,6 +235,31 @@ mod tests {
         );
         s.subtitle_order = "translation_only".into();
         assert!(!render(1280, "Hello", "你好", &s).contains("Hello"));
-        assert!(render(1280, "Hello", "", &s).contains("Hello"));
+        assert!(render(1280, "Hello", "", &s).is_empty());
+        assert!(render(1280, "Hello", "  ", &s).is_empty());
+    }
+
+    #[test]
+    fn independent_styles_follow_their_language_in_either_order() {
+        let mut s = Settings {
+            subtitle_width: 100,
+            subtitle_original_font: "Arial".into(),
+            subtitle_font: "Microsoft YaHei".into(),
+            subtitle_original_color: "#123456".into(),
+            subtitle_color: "#abcdef".into(),
+            subtitle_size: 40,
+            ..Default::default()
+        };
+        let legacy = render(1280, "One", "一", &s);
+        assert_eq!(legacy.matches(r"\fs40").count(), 2);
+        s.subtitle_original_size = Some(20);
+        let original = r"{\fnArial\fs20\1c&H563412&}One";
+        let translated = r"{\fnMicrosoft YaHei\fs40\1c&Hefcdab&}一";
+        assert!(render(1280, "One", "一", &s).ends_with(&format!(r"{original}\N{translated}")));
+        s.subtitle_order = "above".into();
+        assert!(render(1280, "One", "一", &s).ends_with(&format!(r"{translated}\N{original}")));
+        s.subtitle_font = r"Arial}\pos(0,0){".into();
+        assert!(!valid_font(&s.subtitle_font));
+        assert!(!render(1280, "One", "一", &s).contains(r"\pos(0,0)"));
     }
 }

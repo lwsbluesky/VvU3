@@ -341,27 +341,29 @@ test('video capture uses the active session and ignores repeats, edits and pendi
   assert.equal(calls.at(-1).command,'open_recordings');
 });
 
-test('recording notice shows the full path once and the badge follows the actual writer',async()=>{
+test('normal recording uses just the badge, with a short notice after saving',async()=>{
   const {ctx,get,calls}=rig();
   vm.runInContext("activePlayback=true;lastStatus={session,playback:{phase:'playing'}}",ctx);
-  const path=String.raw`D:\我的 视频\recordings\VvU3-123.mkv`;
-  const p={recording:true,recording_pending:true,recording_message:'正在准备录制 · '+path};
+  ctx.updateRecording({recording:false,recording_message:'录像已保存'});
+  const p={recording:true,recording_pending:true,recording_message:null};
   ctx.updateRecording(p);
+  assert.equal(get('record-notice').hidden,true);
   assert.equal(get('record-indicator').hidden,true);
   assert.equal(get('record-video').textContent,'准备中');
-  Object.assign(p,{recording_pending:false,recording_seconds:3,recording_message:'录制中 · '+path});
+  Object.assign(p,{recording_pending:false,recording_seconds:3});
   ctx.updateRecording(p);
   assert.equal(get('record-indicator').hidden,false);
   assert.equal(get('record-indicator').textContent,'00:03');
-  assert.equal(get('record-message').textContent,'录制中 · '+path);
-  await get('record-open').onclick();
-  assert.equal(calls.at(-1).command,'open_recordings');
-  get('record-dismiss').onclick();
-  ctx.updateRecording(p);
   assert.equal(get('record-notice').hidden,true);
-  ctx.updateRecording({recording:false,recording_message:'录像已保存 · '+path});
+  const saved={recording:false,recording_message:'录像已保存'};
+  ctx.updateRecording(saved);
   assert.equal(get('record-notice').hidden,false);
   assert.equal(get('record-indicator').hidden,true);
   assert.equal(get('record-video').disabled,false);
-  assert.equal(get('record-message').textContent,'录像已保存 · '+path);
+  assert.equal(get('record-message').textContent,'录像已保存');
+  await get('record-open').onclick();
+  assert.equal(calls.at(-1).command,'open_recordings');
+  get('record-dismiss').onclick();
+  ctx.updateRecording(saved);
+  assert.equal(get('record-notice').hidden,true);
 });
